@@ -1,0 +1,84 @@
+"""Ollama client for the user-chosen sanitizer and overseer. Loopback only."""
+
+from __future__ import annotations
+
+from engine.config import EngineConfig
+from engine.httpjson import HttpError, get_json, post_json
+
+
+class OllamaError(Exception):
+    def __init__(self, message: str, code: str = "ollama_error"):
+        super().__init__(message)
+        self.code = code
+
+
+def _model_names(tags: dict) -> set[str]:
+    names: set[str] = set()
+    for item in tags.get("models") or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        model = str(item.get("model") or "").strip()
+        if name:
+            names.add(name)
+            names.add(name.split(":")[0])
+        if model:
+            names.add(model)
+            names.add(model.split(":")[0])
+    return names
+
+
+def _installed(tags: dict, model: str) -> bool:
+    names = _model_names(tags)
+    if model in names or f"{model}:latest" in names:
+        return True
+    if model.endswith(":latest") and model[: -len(":latest")] in names:
+        return True
+    if ":" not in model:
+        return any(name == model or name.startswith(f"{model}:") for name in names)
+    return False
+
+
+def require_model(config: EngineConfig, model: str) -> None:
+    url = f"{config.ollama_url}/api/tags"
+    try:
+        tags = get_json(url)
+    except HttpError as exc:
+        raise OllamaError(
+            f"Ollama is not reachable at {config.ollama_url}.",
+            code="ollama_unreachable",
+        ) from exc
+    if not _installed(tags, model):
+        raise OllamaError(
+            f"Local Ollama model {model} is missing. Engine does not fall back to an API model.",
+            code="missing_local_model",
+        )
+
+
+def chat(config: EngineConfig, model: str, system: str, user: str, json_mode: bool = False) -> str:
+    require_model(config, model)
+    payload: dict = {
+        "model": model,
+        "stream": False,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+    }
+    if json_mode:
+        payload["format"] = "json"
+    try:
+        response = post_json(f"{config.ollama_url}/api/chat", payload, timeout=120.0)
+    except HttpError as exc:
+        body = (exc.body or "").lower()
+        if exc.status == 404 or "not found" in body:
+            raise OllamaError(
+                f"Local Ollama model {model} is missing. Engine does not fall back to an API model.",
+                code="missing_local_model",
+            ) from exc
+        raise OllamaError(str(exc), code="ollama_error") from exc
+    message = response.get("message") or {}
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, str) or not content.strip():
+        raise OllamaError("Ollama returned an empty answer.", code="ollama_error")
+    return content
