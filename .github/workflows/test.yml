@@ -1,0 +1,19 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    steps:
+      # checkout@v4 runs git init as SHA-1. This repository uses SHA-256 object
+      # IDs, so that fetch fails with "couldn't find remote ref" for the commit
+      # or merge SHA. checkout@v7 initializes SHA-256 repositories correctly.
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run Engine tests
+        run: python -m unittest discover -s tests -v

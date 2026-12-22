@@ -1,1 +1,113 @@
 # Engine
+
+Engine 0.1.0 is a local backend. ADAPT is the orchestrator and the front door. A caller, usually ADAPT, asks Engine. Engine answers that caller.
+
+Engine sanitizes with a small local model on Ollama, oversees with a larger local model on Ollama, finishes easy work on the machine, and may send only a sanitized remainder to the API provider named in Engine config when the ask allows it. Engine output is unverified advice. Forge, Survey, and Ship keep their own claims.
+
+Engine is not the installer for Forge, Survey, or Ship. ADAPT remains the installer and pin list. A missing local Ollama model fails the Engine ask. Engine does not fall back to an API model, and it does not pick OpenAI or Anthropic as a default destination.
+
+## Requirements
+
+- Python 3.10 or newer
+- Ollama on loopback, with the sanitizer and overseer models the user chose
+- An Engine config file that names those models
+
+Defaults may describe the size class, about 0.5B for the sanitizer and about 2B for the overseer. The user still picks the Ollama tags.
+
+## Identity
+
+```bash
+python3 -m engine --version
+python3 -m engine --runtime-identity
+```
+
+`--version` prints `Engine 0.1.0`. `--runtime-identity` prints `engine.identity.v1` JSON, including the version, so a caller can check the installed copy.
+
+From this checkout, run those commands in the repository root. Set `PYTHONPATH` to the repository root if the package is not otherwise on the path:
+
+```bash
+PYTHONPATH=. python3 -m engine --version
+```
+
+## Config
+
+Engine reads `ENGINE_CONFIG` when that path is set. Otherwise it reads:
+
+- Windows: `%LOCALAPPDATA%\Engine\config.json`
+- Other systems: `$XDG_CONFIG_HOME/engine/config.json`, or `~/.config/engine/config.json`
+
+Example:
+
+```json
+{
+  "ollamaUrl": "http://127.0.0.1:11434",
+  "sanitizerModel": "user-chosen-sanitizer-tag",
+  "overseerModel": "user-chosen-overseer-tag",
+  "api": {
+    "provider": "lab-gateway",
+    "url": "https://gateway.example/v1/chat/completions",
+    "model": "user-chosen-api-model",
+    "protocol": "openai-chat",
+    "apiKeyEnv": "ENGINE_API_KEY"
+  }
+}
+```
+
+`api.provider` is the name the user chose. `api.url` is the destination. `api.protocol` is the wire format: `openai-chat` or `anthropic-messages`. Engine does not hardcode a provider host. Leave `api` out when no API send should be possible. `ollamaUrl` must stay on loopback.
+
+Put the API credential in the environment variable named by `apiKeyEnv`. Do not put the credential in the ask.
+
+## How a caller asks Engine
+
+Send one JSON object on stdin, or pass `--file`:
+
+```json
+{
+  "schema": "engine.ask.v1",
+  "caller": "adapt",
+  "payload": "Summarize the reviewed synthetic ticket.",
+  "allowApi": false
+}
+```
+
+```bash
+PYTHONPATH=. python3 -m engine ask --file ask.json
+```
+
+Fields:
+
+- `caller` — who is asking, for example `adapt`
+- `payload` — the text to work on
+- `allowApi` — `true` only when this ask may send a sanitized remainder to the configured API provider. The default is local-only.
+
+Engine sanitizes, oversees, finishes locally and/or sends the sanitized remainder, combines, and returns JSON on stdout:
+
+```json
+{
+  "schema": "engine.result.v1",
+  "ok": true,
+  "engineVersion": "0.1.0",
+  "caller": "adapt",
+  "verified": false,
+  "advice": true,
+  "route": "local",
+  "result": "…",
+  "brief": "…"
+}
+```
+
+`verified` is always `false`. A Forge result stays Forge's claim. A Survey gate stays Survey's claim. A Ship pass stays Ship's claim.
+
+A failed ask still prints result JSON, with `ok` false and a `code` such as `missing_local_model`, `missing_api_config`, or `invalid_ask`. Exit status is nonzero.
+
+## What stays outside Engine
+
+ADAPT Scout, Doctor, Parcel, Codex, Forge investigate/design/verify, and Survey `--ollama` keep their current model paths until a later explicit move. Ship makes no model call. This repository does not change those tools.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The tests use synthetic payloads and loopback fakes. They check that a planted secret does not appear in a captured API payload, that a local-only ask makes no API model call, and that a missing local model fails the ask without calling another provider.
