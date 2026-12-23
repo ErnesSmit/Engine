@@ -238,11 +238,25 @@ class _LearnProgress:
         print(line, file=sys.stderr, flush=True)
 
 
-TOKEN_REPEAT_LIMIT = "token repeat limit reached"
+LEARN_FATAL_CODES = frozenset({"ollama_unreachable", "missing_local_model", "config_error"})
 
 
-def _is_token_repeat_limit(exc: BaseException) -> bool:
-    return TOKEN_REPEAT_LIMIT in str(exc).lower()
+def _error_code(exc: BaseException) -> str:
+    return str(getattr(exc, "code", "") or "")
+
+
+def _is_fatal_learn_error(exc: BaseException) -> bool:
+    """Failures that mean learning cannot proceed, even after a retry."""
+    if _error_code(exc) in LEARN_FATAL_CODES:
+        return True
+    text = str(exc).lower()
+    return "could not reach" in text or "ollama is not reachable" in text
+
+
+def _is_retryable_learn_chat_error(exc: BaseException) -> bool:
+    if _is_fatal_learn_error(exc):
+        return False
+    return _error_code(exc) == "ollama_error"
 
 
 def _learn_question_count(pack: dict) -> int:
@@ -274,7 +288,7 @@ def _learn_chat(config: EngineConfig, model: str, system: str, user: str) -> str
             )
         except OllamaError as exc:
             last = exc
-            if attempt == 0 and _is_token_repeat_limit(exc):
+            if attempt == 0 and _is_retryable_learn_chat_error(exc):
                 continue
             raise AskError(str(exc), exc.code) from exc
     assert last is not None
@@ -299,17 +313,17 @@ def _learn_checked_for_question(
     question: str,
     secret_values: list[str],
 ) -> dict:
-    """Student then teacher. Token-repeat failures become an unknown note instead of aborting learn."""
+    """Student then teacher. A timeout or other chat error becomes an unknown note."""
     try:
         proposed = _student_note(config, pack, name, question, secret_values)
     except AskError as exc:
-        if _is_token_repeat_limit(exc):
+        if _is_retryable_learn_chat_error(exc):
             return _unknown_checked(secret_values)
         raise
     try:
         return _teacher_check(config, pack, name, question, proposed, secret_values)
     except AskError as exc:
-        if _is_token_repeat_limit(exc):
+        if _is_retryable_learn_chat_error(exc):
             return _unknown_checked(secret_values)
         raise
 
