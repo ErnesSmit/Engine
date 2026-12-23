@@ -39,6 +39,46 @@ def _installed(tags: dict, model: str) -> bool:
     return False
 
 
+def list_models(ollama_url: str) -> list[dict]:
+    url = f"{ollama_url.rstrip('/')}/api/tags"
+    try:
+        tags = get_json(url)
+    except HttpError as exc:
+        raise OllamaError(
+            f"Ollama is not reachable at {ollama_url}.",
+            code="ollama_unreachable",
+        ) from exc
+    models: list[dict] = []
+    seen: set[str] = set()
+    for item in tags.get("models") or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("model") or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        size = item.get("size")
+        models.append(
+            {
+                "name": name,
+                "size": size if isinstance(size, int) else None,
+            }
+        )
+    return models
+
+
+def model_installed(ollama_url: str, model: str) -> bool:
+    url = f"{ollama_url.rstrip('/')}/api/tags"
+    try:
+        tags = get_json(url)
+    except HttpError as exc:
+        raise OllamaError(
+            f"Ollama is not reachable at {ollama_url}.",
+            code="ollama_unreachable",
+        ) from exc
+    return _installed(tags, model)
+
+
 def require_model(config: EngineConfig, model: str) -> None:
     url = f"{config.ollama_url}/api/tags"
     try:

@@ -100,7 +100,7 @@ class EngineCliTests(unittest.TestCase):
     def test_version(self):
         result = run_engine(["--version"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "Engine 0.1.0")
+        self.assertEqual(result.stdout.strip(), "Engine 0.2.0")
 
     def test_runtime_identity(self):
         result = run_engine(["--runtime-identity"])
@@ -108,7 +108,7 @@ class EngineCliTests(unittest.TestCase):
         document = json.loads(result.stdout)
         self.assertEqual(document["schema"], "engine.identity.v1")
         self.assertEqual(document["tool"], "engine")
-        self.assertEqual(document["version"], "0.1.0")
+        self.assertEqual(document["version"], "0.2.0")
         self.assertEqual(document["product"], "Engine")
 
 
@@ -233,6 +233,129 @@ class EngineAskTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         document = json.loads(result.stdout)
         self.assertEqual(document["code"], "invalid_ask")
+
+    def test_worker_tags_are_stored_and_asks_still_use_sanitizer_and_overseer(self):
+        document = {
+            "ollamaUrl": self.ollama.url,
+            "sanitizerModel": SANITIZER,
+            "overseerModel": OVERSEER,
+            "strategy": "multi-model",
+            "workerModels": ["engine-worker-test"],
+            "api": {
+                "provider": "lab-gateway",
+                "url": self.api.url + "/v1/chat",
+                "model": "lab-model",
+                "protocol": "openai-chat",
+                "apiKeyEnv": "ENGINE_TEST_API_KEY",
+            },
+        }
+        self.config_path.write_text(json.dumps(document), encoding="utf-8")
+        result, ask_document = self.ask("Summarize the synthetic ticket.", allow_api=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(ask_document["ok"])
+        chat_models = []
+        for item in self.ollama.requests:
+            if item["path"] == "/api/chat":
+                chat_models.append(json.loads(item["body"]).get("model"))
+        self.assertTrue(chat_models)
+        self.assertTrue(set(chat_models) <= {SANITIZER, OVERSEER})
+        self.assertNotIn("engine-worker-test", chat_models)
+
+
+class EngineSetupTests(unittest.TestCase):
+    def setUp(self):
+        self.ollama = RecordingServer(ollama_handler([SANITIZER, OVERSEER], chat_router)).start()
+        self.temp = tempfile.TemporaryDirectory()
+        self.config_path = Path(self.temp.name) / "config.json"
+        self.env = {"ENGINE_CONFIG": str(self.config_path)}
+
+    def tearDown(self):
+        self.ollama.stop()
+        self.temp.cleanup()
+
+    def proposed(self, **overrides) -> dict:
+        document = {
+            "ollamaUrl": self.ollama.url,
+            "sanitizerModel": SANITIZER,
+            "overseerModel": OVERSEER,
+            "strategy": "local-only",
+        }
+        document.update(overrides)
+        return document
+
+    def test_missing_config_needs_setup(self):
+        result = run_engine(["setup"], env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document = json.loads(result.stdout)
+        self.assertEqual(document["schema"], "engine.setup.v1")
+        self.assertTrue(document["needed"])
+        self.assertIn("missing_config", document["reasons"])
+        self.assertEqual(document["configPath"], str(self.config_path))
+        self.assertNotIn(PLANTED_SECRET, result.stdout)
+
+    def test_models_lists_loopback_tags(self):
+        write_config(self.config_path, self.ollama.url, api_url=None)
+        result = run_engine(["models"], env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document = json.loads(result.stdout)
+        self.assertEqual(document["schema"], "engine.models.v1")
+        names = [item["name"] for item in document["models"]]
+        self.assertEqual(names, [SANITIZER, OVERSEER])
+        self.assertTrue(document["reachable"])
+
+    def test_preview_does_not_write(self):
+        result = run_engine(["config", "preview"], stdin=json.dumps(self.proposed()), env=self.env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        document = json.loads(result.stdout)
+        self.assertEqual(document["schema"], "engine.config.preview.v1")
+        self.assertFalse(document["wrote"])
+        self.assertFalse(self.config_path.exists())
+
+    def test_write_saves_reviewed_config_without_a_key(self):
+        proposed = self.proposed(
+            strategy="hybrid",
+            api={
+                "provider": "openai",
+                "url": "https://api.openai.com/v1/chat/completions",
+                "model": "gpt-test",
+                "protocol": "openai-chat",
+                "apiKeyEnv": "OPENAI_API_KEY",
+            },
+        )
+        result = run_engine(
+            ["config", "write"],
+            stdin=json.dumps(proposed),
+            env={**self.env, "OPENAI_API_KEY": PLANTED_SECRET},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        document = json.loads(result.stdout)
+        self.assertTrue(document["wrote"])
+        self.assertTrue(document["apiKeyPresent"])
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["api"]["apiKeyEnv"], "OPENAI_API_KEY")
+        self.assertNotIn("apiKey", saved["api"])
+        self.assertNotIn(PLANTED_SECRET, self.config_path.read_text(encoding="utf-8"))
+        self.assertNotIn(PLANTED_SECRET, result.stdout)
+        status = json.loads(run_engine(["setup"], env={**self.env, "OPENAI_API_KEY": PLANTED_SECRET}).stdout)
+        self.assertFalse(status["needed"])
+        self.assertTrue(status["apiKeyPresent"])
+        self.assertNotIn(PLANTED_SECRET, json.dumps(status))
+
+    def test_write_refuses_a_key_in_config(self):
+        proposed = self.proposed(apiKey=PLANTED_SECRET)
+        result = run_engine(["config", "write"], stdin=json.dumps(proposed), env=self.env)
+        self.assertEqual(result.returncode, 2)
+        document = json.loads(result.stdout)
+        self.assertFalse(document["ok"])
+        self.assertFalse(self.config_path.exists())
+        self.assertNotIn(PLANTED_SECRET, result.stdout)
+
+    def test_complete_local_config_does_not_need_setup(self):
+        write_config(self.config_path, self.ollama.url, api_url=None)
+        result = run_engine(["setup"], env=self.env)
+        document = json.loads(result.stdout)
+        self.assertFalse(document["needed"], document)
+        self.assertEqual(document["reasons"], [])
 
 
 if __name__ == "__main__":
