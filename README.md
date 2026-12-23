@@ -1,6 +1,6 @@
 # Engine
 
-Engine 0.3.0 is a local backend. ADAPT is the orchestrator and the front door. A caller, usually ADAPT, asks Engine. Engine answers that caller.
+Engine 0.3.1 is a local backend. ADAPT is the orchestrator and the front door. A caller, usually ADAPT, asks Engine. Engine answers that caller.
 
 Engine sanitizes with a small local model on Ollama, oversees with a larger local model on Ollama, finishes easy work on the machine, and may send only a sanitized remainder to the API provider named in Engine config when the ask allows it. Engine output is unverified advice. Forge, Survey, and Ship keep their own claims.
 
@@ -21,7 +21,7 @@ python3 -m engine --version
 python3 -m engine --runtime-identity
 ```
 
-`--version` prints `Engine 0.3.0`. `--runtime-identity` prints `engine.identity.v1` JSON, including the version, so a caller can check the installed copy.
+`--version` prints `Engine 0.3.1`. `--runtime-identity` prints `engine.identity.v1` JSON, including the version, so a caller can check the installed copy.
 
 From this checkout, run those commands in the repository root. Set `PYTHONPATH` to the repository root if the package is not otherwise on the path:
 
@@ -106,7 +106,7 @@ Engine sanitizes, oversees, finishes locally and/or sends the sanitized remainde
 {
   "schema": "engine.result.v1",
   "ok": true,
-  "engineVersion": "0.3.0",
+  "engineVersion": "0.3.1",
   "caller": "adapt",
   "verified": false,
   "advice": true,
@@ -123,6 +123,8 @@ A failed ask still prints result JSON, with `ok` false and a `code` such as `mis
 ## Learning
 
 Learning starts only when a caller sends a reviewed evidence pack. Engine sanitizes the pack, runs a cited student-teacher loop with the sanitizer and overseer the user already chose, and stores cited notes beside Engine config under the private `learning` folder. Model weights stay unchanged. Learning stays local-only. A later question about X may use an API remainder only when that ask allows it.
+
+Learn `/api/chat` calls send `think: false`. Each sanitizer or overseer Learn prompt stays well under a typical 4096-token local context. Engine shortens the pack brief, and splits a sanitizer pass when one brief would still be too long. When Ollama returns an error body, Engine includes that text after the HTTP status line.
 
 The store cites ADAPT records. It does not copy tickets. Notes are bounded per project. Pinned notes and corrections stay. A later learn on a new scan revision marks older unpinned notes stale.
 
