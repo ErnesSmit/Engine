@@ -163,7 +163,7 @@ class EngineCliTests(unittest.TestCase):
     def test_version(self):
         result = run_engine(["--version"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "Engine 0.3.3")
+        self.assertEqual(result.stdout.strip(), "Engine 0.3.4")
 
     def test_runtime_identity(self):
         result = run_engine(["--runtime-identity"])
@@ -171,7 +171,7 @@ class EngineCliTests(unittest.TestCase):
         document = json.loads(result.stdout)
         self.assertEqual(document["schema"], "engine.identity.v1")
         self.assertEqual(document["tool"], "engine")
-        self.assertEqual(document["version"], "0.3.3")
+        self.assertEqual(document["version"], "0.3.4")
         self.assertEqual(document["product"], "Engine")
 
 
@@ -795,6 +795,109 @@ class EngineLearnTests(unittest.TestCase):
             self.assertLess(tokens, LEARN_PROMPT_TOKEN_LIMIT, tokens)
             self.assertLess(tokens, LEARN_CONTEXT_TOKENS, tokens)
             self.assertIs(payload.get("think"), False)
+
+    def test_learn_retries_once_when_ollama_reports_token_repeat_limit(self):
+        repeat_error = {"error": "prediction aborted, token repeat limit reached"}
+        chat_calls = {"n": 0}
+
+        def handler(server, method, path, body):
+            if method == "GET" and path == "/api/tags":
+                return 200, {"models": [{"name": SANITIZER}, {"name": OVERSEER}]}
+            if method == "POST" and path == "/api/chat":
+                chat_calls["n"] += 1
+                if chat_calls["n"] == 1:
+                    return 500, repeat_error
+                payload = json.loads(body.decode("utf-8") or "{}")
+                content = chat_router(payload)
+                return 200, {"message": {"role": "assistant", "content": content}}
+            return 404, {"error": "not found"}
+
+        self.ollama.stop()
+        self.ollama = RecordingServer(handler).start()
+        write_config(self.config_path, self.ollama.url, self.api.url + "/v1/chat")
+        result, document = self.learn(sample_pack())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(document["ok"])
+        chat_bodies = [
+            json.loads(item["body"]) for item in self.ollama.requests if item["path"] == "/api/chat"
+        ]
+        self.assertGreaterEqual(len(chat_bodies), 2)
+        self.assertEqual(chat_bodies[0], chat_bodies[1])
+
+    def test_learn_continues_after_token_repeat_limit_on_one_question(self):
+        repeat_error = {"error": "prediction aborted, token repeat limit reached"}
+        first_entity_question = ENTITY_QUESTIONS[0]
+
+        def should_soft_fail(payload: dict) -> bool:
+            messages = payload.get("messages") or []
+            system = messages[0]["content"] if messages else ""
+            user = messages[1]["content"] if len(messages) > 1 else ""
+            return (
+                "local student" in system
+                and user.startswith("Name: Supplier\n")
+                and f"Question: {first_entity_question}" in user
+            )
+
+        def handler(server, method, path, body):
+            if method == "GET" and path == "/api/tags":
+                return 200, {"models": [{"name": SANITIZER}, {"name": OVERSEER}]}
+            if method == "POST" and path == "/api/chat":
+                payload = json.loads(body.decode("utf-8") or "{}")
+                if should_soft_fail(payload):
+                    return 500, repeat_error
+                content = chat_router(payload)
+                return 200, {"message": {"role": "assistant", "content": content}}
+            return 404, {"error": "not found"}
+
+        self.ollama.stop()
+        self.ollama = RecordingServer(handler).start()
+        write_config(self.config_path, self.ollama.url, self.api.url + "/v1/chat")
+        result, document = self.learn(sample_pack())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(document["ok"])
+        stored = json.loads(self.store_text())
+        failed_notes = [
+            note
+            for note in stored["notes"]
+            if note.get("name") == "Supplier" and note.get("question") == first_entity_question
+        ]
+        self.assertEqual(len(failed_notes), 1)
+        self.assertEqual(failed_notes[0]["status"], "unknown")
+        accepted = [note for note in stored["notes"] if note.get("status") == "accepted"]
+        self.assertTrue(accepted)
+        student_attempts = 0
+        for item in self.ollama.requests:
+            if item["path"] != "/api/chat":
+                continue
+            payload = json.loads(item["body"])
+            if should_soft_fail(payload):
+                student_attempts += 1
+        self.assertEqual(student_attempts, 2)
+
+    def test_sanitize_token_repeat_limit_still_fails_learn(self):
+        repeat_error = {"error": "prediction aborted, token repeat limit reached"}
+
+        def handler(server, method, path, body):
+            if method == "GET" and path == "/api/tags":
+                return 200, {"models": [{"name": SANITIZER}, {"name": OVERSEER}]}
+            if method == "POST" and path == "/api/chat":
+                payload = json.loads(body.decode("utf-8") or "{}")
+                messages = payload.get("messages") or []
+                system = messages[0]["content"] if messages else ""
+                if "local sanitizer" in system and "filteredBrief" in system:
+                    return 500, repeat_error
+                content = chat_router(payload)
+                return 200, {"message": {"role": "assistant", "content": content}}
+            return 404, {"error": "not found"}
+
+        self.ollama.stop()
+        self.ollama = RecordingServer(handler).start()
+        write_config(self.config_path, self.ollama.url, self.api.url + "/v1/chat")
+        result, document = self.learn(sample_pack())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(document["ok"])
+        self.assertEqual(document["code"], "ollama_error")
+        self.assertEqual(self.store_text(), "")
 
     def test_ollama_error_body_follows_http_status_line(self):
         self.ollama.stop()

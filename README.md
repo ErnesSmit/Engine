@@ -1,6 +1,6 @@
 # Engine
 
-Engine 0.3.3 is a local backend. ADAPT is the orchestrator and the front door. A caller, usually ADAPT, asks Engine. Engine answers that caller.
+Engine 0.3.4 is a local backend. ADAPT is the orchestrator and the front door. A caller, usually ADAPT, asks Engine. Engine answers that caller.
 
 Engine sanitizes with a small local model on Ollama, oversees with a larger local model on Ollama, finishes easy work on the machine, and may send only a sanitized remainder to the API provider named in Engine config when the ask allows it. Engine output is unverified advice. Forge, Survey, and Ship keep their own claims.
 
@@ -21,7 +21,7 @@ python3 -m engine --version
 python3 -m engine --runtime-identity
 ```
 
-`--version` prints `Engine 0.3.3`. `--runtime-identity` prints `engine.identity.v1` JSON, including the version, so a caller can check the installed copy.
+`--version` prints `Engine 0.3.4`. `--runtime-identity` prints `engine.identity.v1` JSON, including the version, so a caller can check the installed copy.
 
 From this checkout, run those commands in the repository root. Set `PYTHONPATH` to the repository root if the package is not otherwise on the path:
 
@@ -106,7 +106,7 @@ Engine sanitizes, oversees, finishes locally and/or sends the sanitized remainde
 {
   "schema": "engine.result.v1",
   "ok": true,
-  "engineVersion": "0.3.3",
+  "engineVersion": "0.3.4",
   "caller": "adapt",
   "verified": false,
   "advice": true,
@@ -124,7 +124,7 @@ A failed ask still prints result JSON, with `ok` false and a `code` such as `mis
 
 Learning starts only when a caller sends a reviewed evidence pack. Engine sanitizes the pack, runs a cited student-teacher loop with the sanitizer and overseer the user already chose, and stores cited notes beside Engine config under the private `learning` folder. Model weights stay unchanged. Learning stays local-only. A later question about X may use an API remainder only when that ask allows it.
 
-Learn `/api/chat` calls send `think: false`. Each sanitizer or overseer Learn prompt stays well under a typical 4096-token local context. Engine shortens the pack brief, and splits a sanitizer pass when one brief would still be too long. Each Ollama chat waits up to **300 seconds**. That bound covers a slow local Qwen chat on Windows with Ollama 0.40.25 (`qwen3:0.6b` sanitizer, `qwen3.5:2b` overseer), including cold load and JSON generation. When Ollama returns an error body, Engine includes that text after the HTTP status line.
+Learn `/api/chat` calls send `think: false`. Each sanitizer or overseer Learn prompt stays well under a typical 4096-token local context. Engine shortens the pack brief, and splits a sanitizer pass when one brief would still be too long. Each Ollama chat waits up to **300 seconds**. That bound covers a slow local Qwen chat on Windows with Ollama 0.40.25 (`qwen3:0.6b` sanitizer, `qwen3.5:2b` overseer), including cold load and JSON generation. When Ollama returns an error body, Engine includes that text after the HTTP status line. If the body reports a token repeat limit, Engine retries that chat once. A repeat limit that still fails on a question stores an unknown note and the learn continues. A sanitize failure still stops the learn.
 
 While a learn runs, Engine writes one machine-readable progress line to stderr after each sanitize chunk starts and after each question starts, plus a final finished line. Stdout stays the final JSON. A parent process can show a bar from these lines. Each line is:
 
