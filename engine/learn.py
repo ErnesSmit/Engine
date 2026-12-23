@@ -240,6 +240,13 @@ class _LearnProgress:
 
 LEARN_FATAL_CODES = frozenset({"ollama_unreachable", "missing_local_model", "config_error"})
 
+REASON_CHAT_FAILED = "chat failed after retry"
+REASON_STUDENT_JSON = "student JSON unusable"
+REASON_CITATIONS = "citations not in pack"
+REASON_STUDENT_UNKNOWN = "student unknown"
+REASON_TEACHER_KEEP = "teacher keep false"
+REASON_TEACHER_JSON = "teacher JSON unusable"
+
 
 def _error_code(exc: BaseException) -> str:
     return str(getattr(exc, "code", "") or "")
@@ -295,15 +302,64 @@ def _learn_chat(config: EngineConfig, model: str, system: str, user: str) -> str
     raise AskError(str(last), last.code) from last
 
 
-def _unknown_checked(secret_values: list[str]) -> dict:
+def _model_citation_line(value: Any) -> int | None:
+    """Learn citations accept a JSON integer or a digit string, stored as int."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 1 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            line = int(text)
+            return line if line >= 1 else None
+    return None
+
+
+def _model_citations(raw: Any) -> list[dict]:
+    cleaned: list[dict] = []
+    if not isinstance(raw, list):
+        return cleaned
+    for item in raw:
+        if not isinstance(item, dict) or not item.get("path"):
+            continue
+        line = _model_citation_line(item.get("line"))
+        if line is None:
+            continue
+        cleaned.append({"path": str(item["path"]), "line": line})
+    return cleaned
+
+
+def _unknown_checked(secret_values: list[str], reason: str = REASON_CHAT_FAILED) -> dict:
     return {
         "keep": False,
         "claim": "",
         "citations": [],
         "hypothesis": False,
         "unknown": True,
-        "reason": redact("", secret_values),
+        "reason": redact(reason, secret_values),
     }
+
+
+def _reject_reason(
+    *,
+    student_json_unusable: bool,
+    teacher_json_unusable: bool,
+    cited: bool,
+    teacher_keep: bool,
+    student_unknown: bool,
+) -> str:
+    if student_json_unusable:
+        return REASON_STUDENT_JSON
+    if teacher_json_unusable:
+        return REASON_TEACHER_JSON
+    if not cited:
+        return REASON_CITATIONS
+    if student_unknown:
+        return REASON_STUDENT_UNKNOWN
+    if not teacher_keep:
+        return REASON_TEACHER_KEEP
+    return REASON_TEACHER_KEEP
 
 
 def _learn_checked_for_question(
@@ -382,21 +438,19 @@ def _student_note(
         f"Pack:\n{pack_brief(pack, focus=name)}"
     )
     text = _learn_chat(config, config.sanitizer_model, STUDENT_SYSTEM, user)
+    json_unusable = False
     try:
         proposed = _model_object(text, "learn_failed")
     except AskError:
+        json_unusable = True
         proposed = {"claim": "", "citations": [], "hypothesis": False, "unknown": True}
     claim = proposed.get("claim") if isinstance(proposed.get("claim"), str) else ""
-    citations = proposed.get("citations") if isinstance(proposed.get("citations"), list) else []
-    cleaned_citations = []
-    for item in citations:
-        if isinstance(item, dict) and item.get("path") and isinstance(item.get("line"), int):
-            cleaned_citations.append({"path": str(item["path"]), "line": int(item["line"])})
     return {
         "claim": redact(claim, secret_values),
-        "citations": cleaned_citations,
+        "citations": _model_citations(proposed.get("citations")),
         "hypothesis": bool(proposed.get("hypothesis")),
         "unknown": bool(proposed.get("unknown")) or not claim.strip(),
+        "jsonUnusable": json_unusable,
     }
 
 
@@ -415,22 +469,36 @@ def _teacher_check(
         f"Pack:\n{pack_brief(pack, focus=name)}"
     )
     text = _learn_chat(config, config.overseer_model, TEACHER_SYSTEM, user)
+    teacher_json_unusable = False
     try:
         checked = _model_object(text, "learn_failed")
     except AskError:
+        teacher_json_unusable = True
         checked = {}
-    citations = checked.get("citations") if isinstance(checked.get("citations"), list) else proposed.get("citations")
-    cleaned_citations = []
-    for item in citations or []:
-        if isinstance(item, dict) and item.get("path") and isinstance(item.get("line"), int):
-            cleaned_citations.append({"path": str(item["path"]), "line": int(item["line"])})
+    if isinstance(checked.get("citations"), list):
+        citations = checked.get("citations")
+    else:
+        citations = proposed.get("citations")
+    cleaned_citations = _model_citations(citations)
     cited = citations_in_pack(cleaned_citations, pack)
-    unknown = bool(checked.get("unknown")) or bool(proposed.get("unknown")) or not cited
-    keep = bool(checked.get("keep")) and cited and not unknown
+    teacher_keep = bool(checked.get("keep"))
+    # Teacher keep plus pack citations is enough. A student unknown flag does not veto that.
+    keep = (
+        teacher_keep
+        and cited
+        and not teacher_json_unusable
+        and not bool(proposed.get("jsonUnusable"))
+    )
     claim = checked.get("claim") if isinstance(checked.get("claim"), str) else proposed.get("claim") or ""
-    if not cited:
-        keep = False
-        unknown = True
+    reason = str(checked.get("reason") or "")
+    if not keep:
+        reason = _reject_reason(
+            student_json_unusable=bool(proposed.get("jsonUnusable")),
+            teacher_json_unusable=teacher_json_unusable,
+            cited=cited,
+            teacher_keep=teacher_keep,
+            student_unknown=bool(proposed.get("unknown")),
+        )
         claim = ""
         cleaned_citations = []
     return {
@@ -438,8 +506,8 @@ def _teacher_check(
         "claim": redact(str(claim), secret_values),
         "citations": cleaned_citations if keep else [],
         "hypothesis": bool(checked.get("hypothesis") or proposed.get("hypothesis")),
-        "unknown": unknown or not keep,
-        "reason": redact(str(checked.get("reason") or ""), secret_values),
+        "unknown": not keep,
+        "reason": redact(reason, secret_values),
     }
 
 
@@ -522,6 +590,7 @@ def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
                 "hypothesis": checked["hypothesis"],
                 "unknown": checked["unknown"],
                 "status": "accepted" if checked["keep"] else "unknown",
+                "reason": checked.get("reason") or "",
                 "evidenceRevision": cleaned["revision"],
                 "pinned": False,
                 "stale": False,
@@ -534,6 +603,7 @@ def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
                 note["claim"] = ""
                 note["citations"] = []
                 note["status"] = "unknown"
+                note["reason"] = checked.get("reason") or note.get("reason") or REASON_TEACHER_KEEP
                 upsert_note(store, note)
 
     links = list(cleaned.get("links") or [])
@@ -563,6 +633,7 @@ def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
                 "hypothesis": checked["hypothesis"],
                 "unknown": checked["unknown"],
                 "status": "accepted" if checked["keep"] else "unknown",
+                "reason": checked.get("reason") or "",
                 "evidenceRevision": cleaned["revision"],
                 "pinned": False,
                 "stale": False,
@@ -574,6 +645,8 @@ def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
                 unknowns.append(f"{name}: {question}")
                 note["claim"] = ""
                 note["citations"] = []
+                note["status"] = "unknown"
+                note["reason"] = checked.get("reason") or note.get("reason") or REASON_TEACHER_KEEP
                 upsert_note(store, note)
 
     store["unknowns"] = list(dict.fromkeys(unknowns))[:80]
