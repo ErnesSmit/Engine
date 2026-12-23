@@ -19,6 +19,12 @@ from engine.learn import (
     MAX_ENTITIES,
     MAX_LINKS,
     MAX_QUESTIONS,
+    REASON_CHAT_FAILED,
+    REASON_CITATIONS,
+    REASON_STUDENT_JSON,
+    REASON_STUDENT_UNKNOWN,
+    REASON_TEACHER_JSON,
+    REASON_TEACHER_KEEP,
     STUDENT_SYSTEM,
     TEACHER_SYSTEM,
 )
@@ -163,7 +169,7 @@ class EngineCliTests(unittest.TestCase):
     def test_version(self):
         result = run_engine(["--version"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "Engine 0.3.5")
+        self.assertEqual(result.stdout.strip(), "Engine 0.3.6")
 
     def test_runtime_identity(self):
         result = run_engine(["--runtime-identity"])
@@ -171,7 +177,7 @@ class EngineCliTests(unittest.TestCase):
         document = json.loads(result.stdout)
         self.assertEqual(document["schema"], "engine.identity.v1")
         self.assertEqual(document["tool"], "engine")
-        self.assertEqual(document["version"], "0.3.5")
+        self.assertEqual(document["version"], "0.3.6")
         self.assertEqual(document["product"], "Engine")
 
 
@@ -908,6 +914,9 @@ class EngineLearnTests(unittest.TestCase):
         ]
         self.assertEqual(len(failed_notes), 1)
         self.assertEqual(failed_notes[0]["status"], "unknown")
+        self.assertEqual(failed_notes[0]["reason"], REASON_CHAT_FAILED)
+        self.assertEqual(failed_notes[0]["claim"], "")
+        self.assertEqual(failed_notes[0]["citations"], [])
         accepted = [note for note in stored["notes"] if note.get("status") == "accepted"]
         self.assertTrue(accepted)
         self.assertTrue(self.store_text())
@@ -1185,6 +1194,204 @@ class EngineLearnTests(unittest.TestCase):
         self.assertEqual(progress[0]["total"], total)
         self.assertEqual(progress[-1]["completed"], total)
         json.loads(result.stdout)
+
+    def _learn_with_chat(self, chat) -> tuple:
+        self.ollama.stop()
+        self.ollama = RecordingServer(ollama_handler([SANITIZER, OVERSEER], chat)).start()
+        write_config(self.config_path, self.ollama.url, self.api.url + "/v1/chat")
+        return self.learn(sample_pack())
+
+    def _supplier_notes(self) -> list[dict]:
+        stored = json.loads(self.store_text())
+        return [note for note in stored["notes"] if note.get("name") == "Supplier"]
+
+    def test_unknown_learn_notes_keep_reject_reasons(self):
+        cite = {"path": "src/Supplier.cs", "line": 12}
+
+        def citations_router(payload: dict) -> str:
+            system = (payload.get("messages") or [{}])[0].get("content") or ""
+            if "local student" in system:
+                return json.dumps(
+                    {"claim": "", "citations": [], "hypothesis": False, "unknown": True}
+                )
+            if "local teacher" in system:
+                return json.dumps(
+                    {
+                        "keep": False,
+                        "claim": "",
+                        "citations": [],
+                        "hypothesis": False,
+                        "unknown": True,
+                        "reason": "uncited",
+                    }
+                )
+            return chat_router(payload)
+
+        result, document = self._learn_with_chat(citations_router)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(document["notes"], 0)
+        unknown = self._unknown_supplier_note()
+        self.assertEqual(unknown["reason"], REASON_CITATIONS)
+        self.assertEqual(unknown["claim"], "")
+        self.assertEqual(unknown["citations"], [])
+
+        def student_json_router(payload: dict) -> str:
+            system = (payload.get("messages") or [{}])[0].get("content") or ""
+            if "local student" in system:
+                return "not json"
+            return chat_router(payload)
+
+        result, document = self._learn_with_chat(student_json_router)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self._unknown_supplier_note()["reason"], REASON_STUDENT_JSON)
+
+        def teacher_json_router(payload: dict) -> str:
+            system = (payload.get("messages") or [{}])[0].get("content") or ""
+            if "local teacher" in system:
+                return "not json"
+            return chat_router(payload)
+
+        result, document = self._learn_with_chat(teacher_json_router)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self._unknown_supplier_note()["reason"], REASON_TEACHER_JSON)
+
+        def student_unknown_router(payload: dict) -> str:
+            system = (payload.get("messages") or [{}])[0].get("content") or ""
+            if "local student" in system:
+                return json.dumps(
+                    {
+                        "claim": "Supplier is cited.",
+                        "citations": [cite],
+                        "hypothesis": False,
+                        "unknown": True,
+                    }
+                )
+            if "local teacher" in system:
+                return json.dumps(
+                    {
+                        "keep": False,
+                        "claim": "Supplier is cited.",
+                        "citations": [cite],
+                        "hypothesis": False,
+                        "unknown": True,
+                        "reason": "no",
+                    }
+                )
+            return chat_router(payload)
+
+        result, document = self._learn_with_chat(student_unknown_router)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self._unknown_supplier_note()["reason"], REASON_STUDENT_UNKNOWN)
+
+        def teacher_keep_router(payload: dict) -> str:
+            system = (payload.get("messages") or [{}])[0].get("content") or ""
+            if "local student" in system:
+                return json.dumps(
+                    {
+                        "claim": "Supplier is cited.",
+                        "citations": [cite],
+                        "hypothesis": False,
+                        "unknown": False,
+                    }
+                )
+            if "local teacher" in system:
+                return json.dumps(
+                    {
+                        "keep": False,
+                        "claim": "Supplier is cited.",
+                        "citations": [cite],
+                        "hypothesis": False,
+                        "unknown": False,
+                        "reason": "teacher said no",
+                    }
+                )
+            return chat_router(payload)
+
+        result, document = self._learn_with_chat(teacher_keep_router)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self._unknown_supplier_note()["reason"], REASON_TEACHER_KEEP)
+
+    def test_digit_string_citation_lines_are_stored_as_integers(self):
+        def string_line_router(payload: dict) -> str:
+            system = (payload.get("messages") or [{}])[0].get("content") or ""
+            user = (payload.get("messages") or [{}, {}])[1].get("content") or ""
+            citation = {"path": "src/Supplier.cs", "line": "12"}
+            if user.startswith("Name: Order\n"):
+                citation = {"path": "src/Order.cs", "line": "8"}
+            if "local student" in system:
+                return json.dumps(
+                    {
+                        "claim": "Cited with a digit-string line.",
+                        "citations": [citation],
+                        "hypothesis": False,
+                        "unknown": False,
+                    }
+                )
+            if "local teacher" in system:
+                return json.dumps(
+                    {
+                        "keep": True,
+                        "claim": "Cited with a digit-string line.",
+                        "citations": [citation],
+                        "hypothesis": False,
+                        "unknown": False,
+                        "reason": "cited",
+                    }
+                )
+            return chat_router(payload)
+
+        result, document = self._learn_with_chat(string_line_router)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertGreaterEqual(document["notes"], 1)
+        kept = [note for note in self._supplier_notes() if note.get("status") == "accepted"]
+        self.assertTrue(kept)
+        for note in kept:
+            self.assertTrue(note["citations"])
+            for citation in note["citations"]:
+                self.assertIsInstance(citation["line"], int)
+                self.assertEqual(citation["line"], 12)
+
+    def test_teacher_keep_survives_student_unknown_flag(self):
+        cite = {"path": "src/Supplier.cs", "line": 12}
+
+        def student_unknown_teacher_keep(payload: dict) -> str:
+            system = (payload.get("messages") or [{}])[0].get("content") or ""
+            user = (payload.get("messages") or [{}, {}])[1].get("content") or ""
+            citation = cite
+            if user.startswith("Name: Order\n"):
+                citation = {"path": "src/Order.cs", "line": 8}
+            if "local student" in system:
+                return json.dumps(
+                    {
+                        "claim": "Supplier is cited in the synthetic pack.",
+                        "citations": [citation],
+                        "hypothesis": False,
+                        "unknown": True,
+                    }
+                )
+            if "local teacher" in system:
+                teacher_cite = {"path": "src/Supplier.cs", "line": 12}
+                if "Supplier -> Order" in user:
+                    teacher_cite = {"path": "src/Supplier.cs", "line": 12}
+                return json.dumps(
+                    {
+                        "keep": True,
+                        "claim": "Cited synthetic claim.",
+                        "citations": [teacher_cite],
+                        "hypothesis": False,
+                        "unknown": False,
+                        "reason": "citation in pack",
+                    }
+                )
+            return chat_router(payload)
+
+        result, document = self._learn_with_chat(student_unknown_teacher_keep)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertGreaterEqual(document["notes"], 1)
+        kept = [note for note in self._supplier_notes() if note.get("status") == "accepted"]
+        self.assertTrue(kept)
+        self.assertTrue(all(note.get("claim") for note in kept))
+        self.assertTrue(all(note.get("citations") for note in kept))
 
 
 def large_pack() -> dict:
