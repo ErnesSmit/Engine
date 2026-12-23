@@ -1,6 +1,6 @@
 # Engine
 
-Engine 0.1.0 is a local backend. ADAPT is the orchestrator and the front door. A caller, usually ADAPT, asks Engine. Engine answers that caller.
+Engine 0.2.0 is a local backend. ADAPT is the orchestrator and the front door. A caller, usually ADAPT, asks Engine. Engine answers that caller.
 
 Engine sanitizes with a small local model on Ollama, oversees with a larger local model on Ollama, finishes easy work on the machine, and may send only a sanitized remainder to the API provider named in Engine config when the ask allows it. Engine output is unverified advice. Forge, Survey, and Ship keep their own claims.
 
@@ -21,7 +21,7 @@ python3 -m engine --version
 python3 -m engine --runtime-identity
 ```
 
-`--version` prints `Engine 0.1.0`. `--runtime-identity` prints `engine.identity.v1` JSON, including the version, so a caller can check the installed copy.
+`--version` prints `Engine 0.2.0`. `--runtime-identity` prints `engine.identity.v1` JSON, including the version, so a caller can check the installed copy.
 
 From this checkout, run those commands in the repository root. Set `PYTHONPATH` to the repository root if the package is not otherwise on the path:
 
@@ -55,7 +55,24 @@ Example:
 
 `api.provider` is the name the user chose. `api.url` is the destination. `api.protocol` is the wire format: `openai-chat` or `anthropic-messages`. Engine does not hardcode a provider host. Leave `api` out when no API send should be possible. `ollamaUrl` must stay on loopback.
 
-Put the API credential in the environment variable named by `apiKeyEnv`. Do not put the credential in the ask.
+Put the API credential in the environment variable named by `apiKeyEnv`. Do not put the credential in the ask or in `config.json`.
+
+Optional fields: `strategy` (`local-only`, `hybrid`, or `multi-model`) and `workerModels` (extra local Ollama tags). Engine asks still run one sanitizer and one overseer. Extra worker tags are stored for a later Engine change.
+
+## Setup commands
+
+Engine owns its config file. A caller can ask:
+
+```bash
+PYTHONPATH=. python3 -m engine setup
+PYTHONPATH=. python3 -m engine models
+PYTHONPATH=. python3 -m engine config preview --file proposed.json
+PYTHONPATH=. python3 -m engine config write --file proposed.json
+```
+
+`setup` prints `engine.setup.v1` JSON: whether setup is needed, which checks failed, installed loopback models, and whether the named API environment variable is present. The JSON never includes a key value.
+
+`models` lists loopback Ollama tags. `config preview` validates a proposed file and does not write. `config write` writes the reviewed file after the same checks. A key field or a secret value is refused.
 
 ## How a caller asks Engine
 
@@ -86,7 +103,7 @@ Engine sanitizes, oversees, finishes locally and/or sends the sanitized remainde
 {
   "schema": "engine.result.v1",
   "ok": true,
-  "engineVersion": "0.1.0",
+  "engineVersion": "0.2.0",
   "caller": "adapt",
   "verified": false,
   "advice": true,
