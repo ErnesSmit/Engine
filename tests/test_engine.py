@@ -11,7 +11,18 @@ import unittest
 from pathlib import Path
 
 from engine.ask import SANITIZE_SYSTEM
-from engine.learn import STUDENT_SYSTEM, TEACHER_SYSTEM
+from engine.learn import (
+    ENTITY_QUESTIONS,
+    LINK_QUESTIONS,
+    LEARN_PROGRESS_PREFIX,
+    LEARN_PROGRESS_SCHEMA,
+    MAX_ENTITIES,
+    MAX_LINKS,
+    MAX_QUESTIONS,
+    STUDENT_SYSTEM,
+    TEACHER_SYSTEM,
+)
+from engine.ollama import CHAT_TIMEOUT
 from engine.pack import (
     LEARN_CONTEXT_TOKENS,
     LEARN_PROMPT_TOKEN_LIMIT,
@@ -152,7 +163,7 @@ class EngineCliTests(unittest.TestCase):
     def test_version(self):
         result = run_engine(["--version"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "Engine 0.3.1")
+        self.assertEqual(result.stdout.strip(), "Engine 0.3.2")
 
     def test_runtime_identity(self):
         result = run_engine(["--runtime-identity"])
@@ -160,7 +171,7 @@ class EngineCliTests(unittest.TestCase):
         document = json.loads(result.stdout)
         self.assertEqual(document["schema"], "engine.identity.v1")
         self.assertEqual(document["tool"], "engine")
-        self.assertEqual(document["version"], "0.3.1")
+        self.assertEqual(document["version"], "0.3.2")
         self.assertEqual(document["product"], "Engine")
 
 
@@ -718,6 +729,104 @@ class EngineLearnTests(unittest.TestCase):
         self.assertIn(": {", error)
         self.assertIn('"error"', error)
         self.assertEqual(self.api.requests, [])
+
+    def _progress_documents(self, stderr: str) -> list[dict]:
+        documents = []
+        for line in stderr.splitlines():
+            if not line.startswith(LEARN_PROGRESS_PREFIX):
+                continue
+            documents.append(json.loads(line[len(LEARN_PROGRESS_PREFIX) :]))
+        return documents
+
+    def _expected_learn_total(self, pack: dict) -> tuple[int, int, int]:
+        parsed = parse_pack(pack)
+        chunks = len(pack_brief_chunks(parsed))
+        asked = 0
+        for _entity in list(parsed.get("entities") or [])[:MAX_ENTITIES]:
+            for _question in ENTITY_QUESTIONS:
+                if asked >= MAX_QUESTIONS:
+                    return chunks, asked, chunks + asked
+                asked += 1
+        for _link in list(parsed.get("links") or [])[:MAX_LINKS]:
+            for _question in LINK_QUESTIONS:
+                if asked >= MAX_QUESTIONS:
+                    return chunks, asked, chunks + asked
+                asked += 1
+        return chunks, asked, chunks + asked
+
+    def test_ollama_chat_timeout_is_300_seconds(self):
+        self.assertEqual(CHAT_TIMEOUT, 300.0)
+        from unittest.mock import patch
+
+        from engine.config import load_config
+        from engine.ollama import chat
+
+        captured = {}
+
+        def fake_post(url, payload, headers=None, timeout=60.0):
+            captured["url"] = url
+            captured["timeout"] = timeout
+            captured["think"] = payload.get("think")
+            return {"message": {"role": "assistant", "content": "{}"}}
+
+        with patch.dict(os.environ, self.env, clear=False):
+            config = load_config()
+        with patch("engine.ollama.require_model"), patch("engine.ollama.post_json", side_effect=fake_post):
+            chat(config, SANITIZER, "system", "user", json_mode=True, think=False)
+        self.assertEqual(captured["timeout"], 300.0)
+        self.assertTrue(str(captured["url"]).endswith("/api/chat"))
+        self.assertIs(captured["think"], False)
+
+    def test_learn_writes_progress_lines_on_stderr(self):
+        pack = sample_pack()
+        chunks, questions, total = self._expected_learn_total(pack)
+        result, document = self.learn(pack)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(document["ok"])
+        self.assertEqual(document["schema"], "engine.learn.result.v1")
+        json.loads(result.stdout)
+        progress = self._progress_documents(result.stderr)
+        self.assertTrue(progress)
+        self.assertNotIn(LEARN_PROGRESS_PREFIX, result.stdout)
+        self.assertEqual(progress[0]["schema"], LEARN_PROGRESS_SCHEMA)
+        self.assertEqual(progress[0]["completed"], 0)
+        self.assertEqual(progress[0]["total"], total)
+        self.assertEqual(progress[0]["step"], 1)
+        self.assertIn("Sanitize chunk 1 of", progress[0]["label"])
+        sanitize_labels = [item["label"] for item in progress if str(item["label"]).startswith("Sanitize chunk")]
+        question_labels = [item["label"] for item in progress if str(item["label"]).startswith("Question ")]
+        self.assertEqual(len(sanitize_labels), chunks)
+        self.assertEqual(len(question_labels), questions)
+        for index, item in enumerate(progress, start=1):
+            self.assertEqual(item["schema"], LEARN_PROGRESS_SCHEMA)
+            self.assertEqual(item["total"], total)
+            self.assertIsInstance(item["step"], int)
+            self.assertIsInstance(item["completed"], int)
+            self.assertIsInstance(item["label"], str)
+            self.assertTrue(item["label"])
+            self.assertGreaterEqual(item["completed"], 0)
+            self.assertLessEqual(item["completed"], total)
+            self.assertLessEqual(item["step"], total)
+        self.assertEqual(progress[-1]["completed"], total)
+        self.assertEqual(progress[-1]["step"], total)
+        self.assertEqual(progress[-1]["label"], "Learn finished")
+        self.assertGreaterEqual(len(progress), chunks + questions + 1)
+
+    def test_large_pack_progress_covers_each_sanitize_chunk(self):
+        pack = large_pack()
+        chunks, questions, total = self._expected_learn_total(pack)
+        self.assertGreater(chunks, 1)
+        result, document = self.learn(pack)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(document["ok"])
+        progress = self._progress_documents(result.stderr)
+        sanitize_labels = [item["label"] for item in progress if str(item["label"]).startswith("Sanitize chunk")]
+        question_labels = [item["label"] for item in progress if str(item["label"]).startswith("Question ")]
+        self.assertEqual(sanitize_labels, [f"Sanitize chunk {index} of {chunks}" for index in range(1, chunks + 1)])
+        self.assertEqual(len(question_labels), questions)
+        self.assertEqual(progress[0]["total"], total)
+        self.assertEqual(progress[-1]["completed"], total)
+        json.loads(result.stdout)
 
 
 def large_pack() -> dict:
