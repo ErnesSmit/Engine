@@ -1,6 +1,6 @@
 # Engine
 
-Engine 0.2.0 is a local backend. ADAPT is the orchestrator and the front door. A caller, usually ADAPT, asks Engine. Engine answers that caller.
+Engine 0.3.0 is a local backend. ADAPT is the orchestrator and the front door. A caller, usually ADAPT, asks Engine. Engine answers that caller.
 
 Engine sanitizes with a small local model on Ollama, oversees with a larger local model on Ollama, finishes easy work on the machine, and may send only a sanitized remainder to the API provider named in Engine config when the ask allows it. Engine output is unverified advice. Forge, Survey, and Ship keep their own claims.
 
@@ -21,7 +21,7 @@ python3 -m engine --version
 python3 -m engine --runtime-identity
 ```
 
-`--version` prints `Engine 0.2.0`. `--runtime-identity` prints `engine.identity.v1` JSON, including the version, so a caller can check the installed copy.
+`--version` prints `Engine 0.3.0`. `--runtime-identity` prints `engine.identity.v1` JSON, including the version, so a caller can check the installed copy.
 
 From this checkout, run those commands in the repository root. Set `PYTHONPATH` to the repository root if the package is not otherwise on the path:
 
@@ -89,6 +89,9 @@ Send one JSON object on stdin, or pass `--file`:
 
 ```bash
 PYTHONPATH=. python3 -m engine ask --file ask.json
+PYTHONPATH=. python3 -m engine learn --file learn.json
+PYTHONPATH=. python3 -m engine learn ask --file question.json
+PYTHONPATH=. python3 -m engine notes --file notes.json
 ```
 
 Fields:
@@ -103,7 +106,7 @@ Engine sanitizes, oversees, finishes locally and/or sends the sanitized remainde
 {
   "schema": "engine.result.v1",
   "ok": true,
-  "engineVersion": "0.2.0",
+  "engineVersion": "0.3.0",
   "caller": "adapt",
   "verified": false,
   "advice": true,
@@ -117,6 +120,14 @@ Engine sanitizes, oversees, finishes locally and/or sends the sanitized remainde
 
 A failed ask still prints result JSON, with `ok` false and a `code` such as `missing_local_model`, `missing_api_config`, or `invalid_ask`. Exit status is nonzero.
 
+## Learning
+
+Learning starts only when a caller sends a reviewed evidence pack. Engine sanitizes the pack, runs a cited student-teacher loop with the sanitizer and overseer the user already chose, and stores cited notes beside Engine config under the private `learning` folder. Model weights stay unchanged. Learning stays local-only. A later question about X may use an API remainder only when that ask allows it.
+
+The store cites ADAPT records. It does not copy tickets. Notes are bounded per project. Pinned notes and corrections stay. A later learn on a new scan revision marks older unpinned notes stale.
+
+`engine models` still lists loopback Ollama tags and sizes only. That reading does not choose a 0.5B, 2B, or 4B tag.
+
 ## What stays outside Engine
 
 ADAPT Scout, Doctor, Parcel, Codex, Forge investigate/design/verify, and Survey `--ollama` keep their current model paths until a later explicit move. Ship makes no model call. This repository does not change those tools.
@@ -127,4 +138,4 @@ ADAPT Scout, Doctor, Parcel, Codex, Forge investigate/design/verify, and Survey 
 python3 -m unittest discover -s tests -v
 ```
 
-The tests use synthetic payloads and loopback fakes. They check that a planted secret does not appear in a captured API payload, that a local-only ask makes no API model call, and that a missing local model fails the ask without calling another provider.
+The tests use synthetic payloads and loopback fakes. They check that a planted secret does not appear in a captured API payload, that a local-only ask makes no API model call, and that a missing local model fails the ask without calling another provider. Learning tests check cited notes, the three questions about X, that a planted secret stays out of the store, and that a local-only learn makes no API model call.

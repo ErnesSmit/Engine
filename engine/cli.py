@@ -10,6 +10,17 @@ from pathlib import Path
 from engine.ask import AskError, failure_document, parse_ask, run_ask
 from engine.config import ConfigError
 from engine.identity import print_identity
+from engine.learn import (
+    LEARN_ASK_RESULT_SCHEMA,
+    LEARN_RESULT_SCHEMA,
+    learn_failure,
+    parse_learn,
+    parse_learn_ask,
+    parse_notes,
+    run_learn,
+    run_learn_ask,
+    run_notes,
+)
 from engine.setup import (
     PREVIEW_SCHEMA,
     WRITE_SCHEMA,
@@ -44,8 +55,12 @@ Commands:
   engine config preview [--file PATH]
   engine config write [--file PATH]
   engine ask [--file PATH]
+  engine learn [--file PATH]
+  engine learn ask [--file PATH]
+  engine notes [--file PATH]
 
 Ask JSON fields: caller, payload, allowApi.
+Learn JSON fields: caller, reviewed, pack. Learning stays local-only.
 """
 
 
@@ -90,6 +105,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
     ask = sub.add_parser("ask", help="Run one JSON ask.")
     ask.add_argument("--file", help="Read the ask JSON from this file. Default is stdin.")
+    learn = sub.add_parser("learn", help="Learn from a reviewed evidence pack, or ask about X.")
+    learn.add_argument("learn_command", nargs="?", choices=["ask"], help="Ask about X from stored notes.")
+    learn.add_argument("--file", help="Read the learn JSON from this file. Default is stdin.")
+    notes = sub.add_parser("notes", help="List, correct, or delete cited learning notes.")
+    notes.add_argument("--file", help="Read the notes JSON from this file. Default is stdin.")
     sub.add_parser("setup", help="Report whether Engine config needs setup.")
     sub.add_parser("models", help="List loopback Ollama models.")
     config = sub.add_parser("config", help="Preview or write Engine config.")
@@ -148,6 +168,42 @@ def main(argv: list[str] | None = None) -> int:
         except OSError as exc:
             error = AskError(str(exc), "invalid_ask", 2)
             _print(failure_document(caller, error))
+            return 2
+    if args.command == "learn":
+        caller = None
+        schema = LEARN_ASK_RESULT_SCHEMA if args.learn_command == "ask" else LEARN_RESULT_SCHEMA
+        try:
+            raw = _read_ask(args.file)
+            if isinstance(raw, dict) and isinstance(raw.get("caller"), str):
+                caller = raw.get("caller")
+            if args.learn_command == "ask":
+                document = run_learn_ask(parse_learn_ask(raw))
+            else:
+                document = run_learn(parse_learn(raw))
+            _print(document)
+            return 0
+        except AskError as exc:
+            _print(learn_failure(caller, exc, schema))
+            return exc.status
+        except OSError as exc:
+            error = AskError(str(exc), "invalid_learn", 2)
+            _print(learn_failure(caller, error, schema))
+            return 2
+    if args.command == "notes":
+        caller = None
+        try:
+            raw = _read_ask(args.file)
+            if isinstance(raw, dict) and isinstance(raw.get("caller"), str):
+                caller = raw.get("caller")
+            document = run_notes(parse_notes(raw))
+            _print(document)
+            return 0
+        except AskError as exc:
+            _print(learn_failure(caller, exc, "engine.notes.result.v1"))
+            return exc.status
+        except OSError as exc:
+            error = AskError(str(exc), "invalid_learn", 2)
+            _print(learn_failure(caller, error, "engine.notes.result.v1"))
             return 2
     parser.print_help()
     return 2
