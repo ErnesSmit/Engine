@@ -163,7 +163,7 @@ class EngineCliTests(unittest.TestCase):
     def test_version(self):
         result = run_engine(["--version"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "Engine 0.3.4")
+        self.assertEqual(result.stdout.strip(), "Engine 0.3.5")
 
     def test_runtime_identity(self):
         result = run_engine(["--runtime-identity"])
@@ -171,7 +171,7 @@ class EngineCliTests(unittest.TestCase):
         document = json.loads(result.stdout)
         self.assertEqual(document["schema"], "engine.identity.v1")
         self.assertEqual(document["tool"], "engine")
-        self.assertEqual(document["version"], "0.3.4")
+        self.assertEqual(document["version"], "0.3.5")
         self.assertEqual(document["product"], "Engine")
 
 
@@ -874,6 +874,162 @@ class EngineLearnTests(unittest.TestCase):
                 student_attempts += 1
         self.assertEqual(student_attempts, 2)
 
+    def _question_chat_handler(self, should_fail, fail_response):
+        def handler(server, method, path, body):
+            if method == "GET" and path == "/api/tags":
+                return 200, {"models": [{"name": SANITIZER}, {"name": OVERSEER}]}
+            if method == "POST" and path == "/api/chat":
+                payload = json.loads(body.decode("utf-8") or "{}")
+                if should_fail(payload):
+                    return fail_response
+                content = chat_router(payload)
+                return 200, {"message": {"role": "assistant", "content": content}}
+            return 404, {"error": "not found"}
+
+        return handler
+
+    def _first_supplier_student(self, payload: dict) -> bool:
+        messages = payload.get("messages") or []
+        system = messages[0]["content"] if messages else ""
+        user = messages[1]["content"] if len(messages) > 1 else ""
+        return (
+            "local student" in system
+            and user.startswith("Name: Supplier\n")
+            and f"Question: {ENTITY_QUESTIONS[0]}" in user
+        )
+
+    def _assert_one_question_unknown_and_learn_continued(self, document: dict) -> None:
+        self.assertTrue(document["ok"])
+        stored = json.loads(self.store_text())
+        failed_notes = [
+            note
+            for note in stored["notes"]
+            if note.get("name") == "Supplier" and note.get("question") == ENTITY_QUESTIONS[0]
+        ]
+        self.assertEqual(len(failed_notes), 1)
+        self.assertEqual(failed_notes[0]["status"], "unknown")
+        accepted = [note for note in stored["notes"] if note.get("status") == "accepted"]
+        self.assertTrue(accepted)
+        self.assertTrue(self.store_text())
+
+    def _count_question_attempts(self, should_fail) -> int:
+        attempts = 0
+        for item in self.ollama.requests:
+            if item["path"] != "/api/chat":
+                continue
+            payload = json.loads(item["body"])
+            if should_fail(payload):
+                attempts += 1
+        return attempts
+
+    def test_learn_continues_after_timeout_on_one_question(self):
+        import time
+        from unittest.mock import patch
+
+        from engine.learn import parse_learn, run_learn
+
+        def handler(server, method, path, body):
+            if method == "GET" and path == "/api/tags":
+                return 200, {"models": [{"name": SANITIZER}, {"name": OVERSEER}]}
+            if method == "POST" and path == "/api/chat":
+                payload = json.loads(body.decode("utf-8") or "{}")
+                if self._first_supplier_student(payload):
+                    time.sleep(1.0)
+                content = chat_router(payload)
+                return 200, {"message": {"role": "assistant", "content": content}}
+            return 404, {"error": "not found"}
+
+        self.ollama.stop()
+        self.ollama = RecordingServer(handler).start()
+        write_config(self.config_path, self.ollama.url, self.api.url + "/v1/chat")
+        request = parse_learn(
+            {
+                "schema": "engine.learn.v1",
+                "caller": "adapt",
+                "reviewed": True,
+                "allowApi": False,
+                "pack": sample_pack(),
+            }
+        )
+        with (
+            patch.dict(os.environ, self.env, clear=False),
+            patch("engine.ollama.CHAT_TIMEOUT", 0.3),
+            patch("sys.stderr"),
+        ):
+            document = run_learn(request)
+        self._assert_one_question_unknown_and_learn_continued(document)
+        self.assertEqual(self._count_question_attempts(self._first_supplier_student), 2)
+
+    def test_learn_continues_after_non_repeat_ollama_error_on_one_question(self):
+        other_error = {"error": "llama-server process has terminated: CUDA error"}
+
+        self.ollama.stop()
+        self.ollama = RecordingServer(
+            self._question_chat_handler(self._first_supplier_student, (500, other_error))
+        ).start()
+        write_config(self.config_path, self.ollama.url, self.api.url + "/v1/chat")
+        result, document = self.learn(sample_pack())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self._assert_one_question_unknown_and_learn_continued(document)
+        self.assertEqual(self._count_question_attempts(self._first_supplier_student), 2)
+
+    def test_unreachable_ollama_still_fails_learn(self):
+        write_config(self.config_path, "http://127.0.0.1:1", self.api.url + "/v1/chat")
+        result, document = self.learn(sample_pack())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(document["ok"])
+        self.assertEqual(document["code"], "ollama_unreachable")
+        self.assertEqual(self.store_text(), "")
+        self.assertEqual(self.api.requests, [])
+
+    def test_learn_ask_retries_once_then_returns_ollama_error(self):
+        def reject_all(payload: dict) -> str:
+            messages = payload.get("messages") or []
+            system = messages[0]["content"] if messages else ""
+            if "local student" in system:
+                return json.dumps(
+                    {"claim": "", "citations": [], "hypothesis": False, "unknown": True}
+                )
+            if "local teacher" in system:
+                return json.dumps(
+                    {
+                        "keep": False,
+                        "claim": "",
+                        "citations": [],
+                        "hypothesis": False,
+                        "unknown": True,
+                        "reason": "uncited",
+                    }
+                )
+            return chat_router(payload)
+
+        self.ollama.stop()
+        self.ollama = RecordingServer(ollama_handler([SANITIZER, OVERSEER], reject_all)).start()
+        write_config(self.config_path, self.ollama.url, self.api.url + "/v1/chat")
+        learned, _ = self.learn(sample_pack())
+        self.assertEqual(learned.returncode, 0, learned.stdout + learned.stderr)
+
+        ask_error = {"error": "model runner failed to sample"}
+        chat_calls = {"n": 0}
+
+        def handler(server, method, path, body):
+            if method == "GET" and path == "/api/tags":
+                return 200, {"models": [{"name": SANITIZER}, {"name": OVERSEER}]}
+            if method == "POST" and path == "/api/chat":
+                chat_calls["n"] += 1
+                return 500, ask_error
+            return 404, {"error": "not found"}
+
+        self.ollama.stop()
+        self.ollama = RecordingServer(handler).start()
+        write_config(self.config_path, self.ollama.url, self.api.url + "/v1/chat")
+        result, document = self.ask_about("What does Supplier do?")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(document["ok"])
+        self.assertEqual(document["code"], "ollama_error")
+        self.assertEqual(chat_calls["n"], 2)
+        self.assertIn("model runner failed to sample", document["error"])
+
     def test_sanitize_token_repeat_limit_still_fails_learn(self):
         repeat_error = {"error": "prediction aborted, token repeat limit reached"}
 
@@ -898,6 +1054,8 @@ class EngineLearnTests(unittest.TestCase):
         self.assertFalse(document["ok"])
         self.assertEqual(document["code"], "ollama_error")
         self.assertEqual(self.store_text(), "")
+        chat_calls = [item for item in self.ollama.requests if item["path"] == "/api/chat"]
+        self.assertEqual(len(chat_calls), 2)
 
     def test_ollama_error_body_follows_http_status_line(self):
         self.ollama.stop()
@@ -927,6 +1085,8 @@ class EngineLearnTests(unittest.TestCase):
         self.assertIn(": {", error)
         self.assertIn('"error"', error)
         self.assertEqual(self.api.requests, [])
+        chat_calls = [item for item in self.ollama.requests if item["path"] == "/api/chat"]
+        self.assertEqual(len(chat_calls), 2)
 
     def _progress_documents(self, stderr: str) -> list[dict]:
         documents = []
