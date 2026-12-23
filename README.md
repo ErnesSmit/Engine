@@ -1,6 +1,6 @@
 # Engine
 
-Engine 0.3.2 is a local backend. ADAPT is the orchestrator and the front door. A caller, usually ADAPT, asks Engine. Engine answers that caller.
+Engine 0.3.3 is a local backend. ADAPT is the orchestrator and the front door. A caller, usually ADAPT, asks Engine. Engine answers that caller.
 
 Engine sanitizes with a small local model on Ollama, oversees with a larger local model on Ollama, finishes easy work on the machine, and may send only a sanitized remainder to the API provider named in Engine config when the ask allows it. Engine output is unverified advice. Forge, Survey, and Ship keep their own claims.
 
@@ -21,7 +21,7 @@ python3 -m engine --version
 python3 -m engine --runtime-identity
 ```
 
-`--version` prints `Engine 0.3.2`. `--runtime-identity` prints `engine.identity.v1` JSON, including the version, so a caller can check the installed copy.
+`--version` prints `Engine 0.3.3`. `--runtime-identity` prints `engine.identity.v1` JSON, including the version, so a caller can check the installed copy.
 
 From this checkout, run those commands in the repository root. Set `PYTHONPATH` to the repository root if the package is not otherwise on the path:
 
@@ -106,7 +106,7 @@ Engine sanitizes, oversees, finishes locally and/or sends the sanitized remainde
 {
   "schema": "engine.result.v1",
   "ok": true,
-  "engineVersion": "0.3.2",
+  "engineVersion": "0.3.3",
   "caller": "adapt",
   "verified": false,
   "advice": true,
@@ -134,7 +134,7 @@ engine.learn.progress {"completed":0,"label":"Sanitize chunk 1 of 1","schema":"e
 
 `step` is the current 1-based unit. `completed` is how many units have finished. `total` is sanitize chunks plus the questions this learn will ask. `label` is a short description such as `Sanitize chunk 1 of 3` or `Question 4 of 20: Supplier`. The prefix `engine.learn.progress ` marks the line. Compact JSON uses sorted keys.
 
-The store cites ADAPT records. It does not copy tickets. Notes are bounded per project. Pinned notes and corrections stay. A later learn on a new scan revision marks older unpinned notes stale.
+The store cites ADAPT records. It does not copy tickets. Notes are bounded per project. Pinned notes and corrections stay. A correction saved on an unknown note is reused by a later ask, and a later learn keeps that correction. A later learn on a new scan revision marks older unpinned notes stale.
 
 `engine models` still lists loopback Ollama tags and sizes only. That reading does not choose a 0.5B, 2B, or 4B tag.
 
@@ -148,4 +148,4 @@ ADAPT Scout, Doctor, Parcel, Codex, Forge investigate/design/verify, and Survey 
 python3 -m unittest discover -s tests -v
 ```
 
-The tests use synthetic payloads and loopback fakes. They check that a planted secret does not appear in a captured API payload, that a local-only ask makes no API model call, and that a missing local model fails the ask without calling another provider. Learning tests check cited notes, the three questions about X, that a planted secret stays out of the store, that a local-only learn makes no API model call, that each Ollama chat waits 300 seconds, and that learn progress lines stay on stderr.
+The tests use synthetic payloads and loopback fakes. They check that a planted secret does not appear in a captured API payload, that a local-only ask makes no API model call, and that a missing local model fails the ask without calling another provider. Learning tests check cited notes, the three questions about X, that a planted secret stays out of the store, that a local-only learn makes no API model call, that each Ollama chat waits 300 seconds, that learn progress lines stay on stderr, and that a correction on an unknown note is returned by ask and kept by a later learn.
