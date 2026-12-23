@@ -393,6 +393,26 @@ def _kind_for_question(question: str) -> str:
     return "does"
 
 
+def _correction_text(note: dict) -> str:
+    return str(note.get("correction") or "").strip()
+
+
+def _saved_correction(store: dict, project_key: str, name: str, question: str, revision: str) -> dict | None:
+    wanted_id = note_id(project_key, name, question, revision)
+    for note in list_notes(store):
+        if not _correction_text(note):
+            continue
+        if note.get("id") == wanted_id:
+            return note
+        if (
+            note.get("name") == name
+            and note.get("question") == question
+            and note.get("evidenceRevision") == revision
+        ):
+            return note
+    return None
+
+
 def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
     loaded = _load(config)
     _require_local(loaded)
@@ -425,6 +445,10 @@ def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
                 continue
             asked += 1
             progress.begin(f"Question {asked} of {question_total}: {name}")
+            if _saved_correction(store, cleaned["projectKey"], name, question, cleaned["revision"]):
+                progress.finish_unit()
+                covered.append(name)
+                continue
             proposed = _student_note(loaded, cleaned, name, question, secret_values)
             checked = _teacher_check(loaded, cleaned, name, question, proposed, secret_values)
             progress.finish_unit()
@@ -463,6 +487,10 @@ def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
                 continue
             asked += 1
             progress.begin(f"Question {asked} of {question_total}: {name}")
+            if _saved_correction(store, cleaned["projectKey"], name, question, cleaned["revision"]):
+                progress.finish_unit()
+                covered.append(name)
+                continue
             proposed = _student_note(loaded, cleaned, name, question, secret_values)
             checked = _teacher_check(loaded, cleaned, name, question, proposed, secret_values)
             progress.finish_unit()
@@ -567,13 +595,17 @@ def _notes_for_kind(notes: list[dict], kind: str) -> list[dict]:
         "future": {"future"},
         "improve": {"improve"},
     }.get(kind, {"does", "link", "future", "improve"})
-    current = [
-        note
-        for note in notes
-        if note.get("status") == "accepted"
-        and not note.get("stale")
-        and (note.get("kind") in wanted or note.get("correction"))
-    ]
+    current = []
+    for note in notes:
+        if note.get("stale"):
+            continue
+        correction = _correction_text(note)
+        if correction:
+            current.append(note)
+            continue
+        if note.get("status") == "accepted" and note.get("kind") in wanted:
+            current.append(note)
+    current.sort(key=lambda item: 0 if _correction_text(item) else 1)
     return current
 
 

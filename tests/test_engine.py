@@ -163,7 +163,7 @@ class EngineCliTests(unittest.TestCase):
     def test_version(self):
         result = run_engine(["--version"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "Engine 0.3.2")
+        self.assertEqual(result.stdout.strip(), "Engine 0.3.3")
 
     def test_runtime_identity(self):
         result = run_engine(["--runtime-identity"])
@@ -171,7 +171,7 @@ class EngineCliTests(unittest.TestCase):
         document = json.loads(result.stdout)
         self.assertEqual(document["schema"], "engine.identity.v1")
         self.assertEqual(document["tool"], "engine")
-        self.assertEqual(document["version"], "0.3.2")
+        self.assertEqual(document["version"], "0.3.3")
         self.assertEqual(document["product"], "Engine")
 
 
@@ -646,6 +646,101 @@ class EngineLearnTests(unittest.TestCase):
         notes = json.loads(corrected.stdout)["notes"]
         self.assertEqual(notes[0]["correction"], "Supplier is the cited purchasing type.")
         self.assertTrue(notes[0]["pinned"])
+
+    def _use_reject_all_models(self) -> None:
+        self.ollama.stop()
+
+        def reject_router(payload: dict) -> str:
+            messages = payload.get("messages") or []
+            system = messages[0]["content"] if messages else ""
+            if "local student" in system:
+                return json.dumps(
+                    {"claim": "", "citations": [], "hypothesis": False, "unknown": True}
+                )
+            if "local teacher" in system:
+                return json.dumps(
+                    {
+                        "keep": False,
+                        "claim": "",
+                        "citations": [],
+                        "hypothesis": False,
+                        "unknown": True,
+                        "reason": "uncited",
+                    }
+                )
+            return chat_router(payload)
+
+        self.ollama = RecordingServer(ollama_handler([SANITIZER, OVERSEER], reject_router)).start()
+        write_config(self.config_path, self.ollama.url, self.api.url + "/v1/chat")
+
+    def _unknown_supplier_note(self) -> dict:
+        stored = json.loads(self.store_text())
+        unknown = [
+            note
+            for note in stored["notes"]
+            if note.get("name") == "Supplier" and note.get("status") == "unknown"
+        ]
+        self.assertTrue(unknown, stored)
+        return unknown[0]
+
+    def _correct_note(self, note_id: str, text: str) -> dict:
+        corrected = run_engine(
+            ["notes"],
+            stdin=json.dumps(
+                {
+                    "schema": "engine.notes.v1",
+                    "caller": "adapt",
+                    "projectKey": "synthetic-shop",
+                    "action": "correct",
+                    "id": note_id,
+                    "text": text,
+                }
+            ),
+            env=self.env,
+        )
+        self.assertEqual(corrected.returncode, 0, corrected.stdout + corrected.stderr)
+        notes = json.loads(corrected.stdout)["notes"]
+        self.assertEqual(notes[0]["correction"], text)
+        self.assertTrue(notes[0]["pinned"])
+        return notes[0]
+
+    def test_unknown_note_correction_is_returned_by_ask(self):
+        self._use_reject_all_models()
+        learned, document = self.learn(sample_pack())
+        self.assertEqual(learned.returncode, 0, learned.stdout + learned.stderr)
+        self.assertEqual(document["notes"], 0)
+        note = self._unknown_supplier_note()
+        correction = "Supplier records purchasing contacts for this shop."
+        saved = self._correct_note(note["id"], correction)
+        self.assertEqual(saved["status"], "unknown")
+        result, asked = self.ask_about("What does Supplier do?")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(asked["ok"])
+        self.assertTrue(asked["reused"])
+        self.assertEqual(asked["result"], correction)
+        self.assertNotIn("stayed unknown", asked["result"].lower())
+
+    def test_later_learn_keeps_unknown_note_correction(self):
+        self._use_reject_all_models()
+        learned, document = self.learn(sample_pack())
+        self.assertEqual(learned.returncode, 0, learned.stdout + learned.stderr)
+        self.assertEqual(document["notes"], 0)
+        note = self._unknown_supplier_note()
+        correction = "Supplier records purchasing contacts for this shop."
+        self._correct_note(note["id"], correction)
+        later, later_document = self.learn(sample_pack())
+        self.assertEqual(later.returncode, 0, later.stdout + later.stderr)
+        self.assertTrue(later_document["ok"])
+        stored = json.loads(self.store_text())
+        kept = [item for item in stored["notes"] if item.get("id") == note["id"]]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["correction"], correction)
+        self.assertTrue(kept[0]["pinned"])
+        self.assertFalse(kept[0].get("stale"))
+        result, asked = self.ask_about("What does Supplier do?")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(asked["reused"])
+        self.assertEqual(asked["result"], correction)
 
     def _chat_payloads(self) -> list[dict]:
         payloads = []
