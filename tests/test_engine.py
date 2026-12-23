@@ -10,6 +10,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from engine.ask import SANITIZE_SYSTEM
+from engine.learn import STUDENT_SYSTEM, TEACHER_SYSTEM
+from engine.pack import (
+    LEARN_CONTEXT_TOKENS,
+    LEARN_PROMPT_TOKEN_LIMIT,
+    estimate_tokens,
+    learn_prompt_tokens,
+    pack_brief,
+    pack_brief_chunks,
+    parse_pack,
+)
 from tests.fakes import RecordingServer, api_handler, ollama_handler
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -141,7 +152,7 @@ class EngineCliTests(unittest.TestCase):
     def test_version(self):
         result = run_engine(["--version"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "Engine 0.3.0")
+        self.assertEqual(result.stdout.strip(), "Engine 0.3.1")
 
     def test_runtime_identity(self):
         result = run_engine(["--runtime-identity"])
@@ -149,7 +160,7 @@ class EngineCliTests(unittest.TestCase):
         document = json.loads(result.stdout)
         self.assertEqual(document["schema"], "engine.identity.v1")
         self.assertEqual(document["tool"], "engine")
-        self.assertEqual(document["version"], "0.3.0")
+        self.assertEqual(document["version"], "0.3.1")
         self.assertEqual(document["product"], "Engine")
 
 
@@ -624,6 +635,150 @@ class EngineLearnTests(unittest.TestCase):
         notes = json.loads(corrected.stdout)["notes"]
         self.assertEqual(notes[0]["correction"], "Supplier is the cited purchasing type.")
         self.assertTrue(notes[0]["pinned"])
+
+    def _chat_payloads(self) -> list[dict]:
+        payloads = []
+        for item in self.ollama.requests:
+            if item["path"] == "/api/chat":
+                payloads.append(json.loads(item["body"]))
+        return payloads
+
+    def test_learn_chat_sends_think_false(self):
+        result, document = self.learn(sample_pack())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(document["ok"])
+        payloads = self._chat_payloads()
+        self.assertTrue(payloads)
+        for payload in payloads:
+            self.assertIn("think", payload)
+            self.assertIs(payload["think"], False)
+
+    def test_large_pack_learn_prompts_stay_under_local_context(self):
+        pack = large_pack()
+        parsed = parse_pack(pack)
+        dumped = json.dumps(parsed, indent=2, sort_keys=True)
+        self.assertGreater(estimate_tokens(dumped), LEARN_CONTEXT_TOKENS)
+        brief = pack_brief(parsed)
+        self.assertLess(learn_prompt_tokens(SANITIZE_SYSTEM, brief), LEARN_PROMPT_TOKEN_LIMIT)
+        self.assertLess(learn_prompt_tokens(SANITIZE_SYSTEM, brief), LEARN_CONTEXT_TOKENS)
+        chunks = pack_brief_chunks(parsed)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertLess(learn_prompt_tokens(SANITIZE_SYSTEM, chunk), LEARN_PROMPT_TOKEN_LIMIT)
+            self.assertLess(learn_prompt_tokens(SANITIZE_SYSTEM, chunk), LEARN_CONTEXT_TOKENS)
+        focused = pack_brief(parsed, focus="Supplier")
+        student_user = f"Name: Supplier\nQuestion: What is this entity, area, or feature?\nPack:\n{focused}"
+        teacher_user = (
+            "Name: Supplier\nQuestion: What is this entity, area, or feature?\n"
+            f"Student note:\n{json.dumps({'claim': 'cited', 'citations': []}, sort_keys=True)}\n"
+            f"Pack:\n{focused}"
+        )
+        self.assertLess(learn_prompt_tokens(STUDENT_SYSTEM, student_user), LEARN_PROMPT_TOKEN_LIMIT)
+        self.assertLess(learn_prompt_tokens(TEACHER_SYSTEM, teacher_user), LEARN_PROMPT_TOKEN_LIMIT)
+
+        result, document = self.learn(pack)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(document["ok"])
+        payloads = self._chat_payloads()
+        self.assertTrue(payloads)
+        for payload in payloads:
+            messages = payload.get("messages") or []
+            system = messages[0]["content"] if messages else ""
+            user = messages[1]["content"] if len(messages) > 1 else ""
+            tokens = learn_prompt_tokens(system, user)
+            self.assertLess(tokens, LEARN_PROMPT_TOKEN_LIMIT, tokens)
+            self.assertLess(tokens, LEARN_CONTEXT_TOKENS, tokens)
+            self.assertIs(payload.get("think"), False)
+
+    def test_ollama_error_body_follows_http_status_line(self):
+        self.ollama.stop()
+
+        def failing_handler(models):
+            def handle(server, method, path, body):
+                if method == "GET" and path == "/api/tags":
+                    return 200, {"models": [{"name": name} for name in models]}
+                if method == "POST" and path == "/api/chat":
+                    return 400, {"error": "model runner failed to sample"}
+                return 404, {"error": "not found"}
+
+            return handle
+
+        self.ollama = RecordingServer(failing_handler([SANITIZER, OVERSEER])).start()
+        write_config(self.config_path, self.ollama.url, self.api.url + "/v1/chat")
+        result, document = self.learn(sample_pack())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(document["ok"])
+        self.assertEqual(document["code"], "ollama_error")
+        error = document["error"]
+        self.assertIn("HTTP 400 from ", error)
+        self.assertIn("/api/chat", error)
+        status_at = error.index("HTTP 400 from ")
+        body_at = error.index("model runner failed to sample")
+        self.assertGreater(body_at, status_at)
+        self.assertIn(": {", error)
+        self.assertIn('"error"', error)
+        self.assertEqual(self.api.requests, [])
+
+
+def large_pack() -> dict:
+    pack = sample_pack()
+    entities = []
+    for index in range(48):
+        name = "Supplier" if index == 0 else ("Order" if index == 1 else f"Entity{index:02d}")
+        path = "src/Supplier.cs" if name == "Supplier" else ("src/Order.cs" if name == "Order" else f"src/{name}.cs")
+        line = 12 if name == "Supplier" else (8 if name == "Order" else index + 1)
+        entities.append(
+            {
+                "name": name,
+                "kind": "type",
+                "area": "Purchasing",
+                "facts": [
+                    f"{name} fact {fact} is a cited local statement with enough words to grow the pack."
+                    for fact in range(4)
+                ],
+                "citations": [
+                    {"path": path, "line": line + cite, "revision": "REV1"}
+                    for cite in range(4)
+                ],
+            }
+        )
+    pack["entities"] = entities
+    pack["links"] = [
+        {
+            "from": entities[index]["name"],
+            "to": entities[(index + 1) % len(entities)]["name"],
+            "kind": "uses",
+            "citations": [{"path": "src/Supplier.cs", "line": 12, "revision": "REV1"}],
+        }
+        for index in range(48)
+    ]
+    pack["features"] = [
+        {
+            "name": f"Feature{index}",
+            "facts": [f"Feature {index} fact {fact} stays in the reviewed pack." for fact in range(4)],
+            "citations": [{"path": "docs/Purchasing.md", "line": 3, "revision": "REV1"}],
+        }
+        for index in range(24)
+    ]
+    pack["docs"] = [
+        {
+            "heading": f"Heading {index}",
+            "facts": [f"Doc {index} fact {fact} stays in the reviewed pack." for fact in range(4)],
+            "citations": [{"path": "docs/Purchasing.md", "line": 3, "revision": "REV1"}],
+        }
+        for index in range(24)
+    ]
+    pack["tickets"] = [
+        {
+            "id": f"ADP-{index}",
+            "title": f"Show history for item {index}",
+            "citations": [{"path": "docs/Purchasing.md", "line": 9, "revision": "REV1"}],
+        }
+        for index in range(24)
+    ]
+    pack["unknowns"] = [f"Unknown fact {index} stayed unresolved." for index in range(24)]
+    pack["scanLimits"] = [f"Scan limit {index} stayed in force." for index in range(12)]
+    return pack
 
 
 if __name__ == "__main__":

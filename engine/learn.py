@@ -12,8 +12,10 @@ from engine.ollama import OllamaError, chat, list_models, require_model
 from engine.pack import (
     PackError,
     citations_in_pack,
+    fit_learn_user,
     names_in_pack,
     pack_brief,
+    pack_brief_chunks,
     parse_pack,
     redact_pack,
 )
@@ -200,24 +202,34 @@ def _require_local(config: EngineConfig) -> None:
         raise AskError(str(exc), exc.code) from exc
 
 
-def _sanitize_pack(config: EngineConfig, pack: dict) -> tuple[dict, str, list[str]]:
-    brief = pack_brief(pack)
-    secret_values = find_secret_values(brief)
+def _learn_chat(config: EngineConfig, model: str, system: str, user: str) -> str:
     try:
-        sanitize_text = chat(
+        return chat(
             config,
-            config.sanitizer_model,
-            SANITIZE_SYSTEM,
-            brief,
+            model,
+            system,
+            fit_learn_user(system, user),
             json_mode=True,
+            think=False,
         )
     except OllamaError as exc:
         raise AskError(str(exc), exc.code) from exc
-    sanitized = _model_object(sanitize_text, "sanitize_failed")
-    filtered = sanitized.get("filteredBrief")
-    if not isinstance(filtered, str) or not filtered.strip():
-        filtered = brief
-    cleaned_text = redact(filtered, secret_values)
+
+
+def _sanitize_pack(config: EngineConfig, pack: dict) -> tuple[dict, str, list[str]]:
+    encoded = json.dumps(pack, ensure_ascii=True)
+    secret_values = find_secret_values(encoded)
+    chunks = pack_brief_chunks(pack)
+    filtered_parts: list[str] = []
+    for chunk in chunks:
+        sanitize_text = _learn_chat(config, config.sanitizer_model, SANITIZE_SYSTEM, chunk)
+        sanitized = _model_object(sanitize_text, "sanitize_failed")
+        filtered = sanitized.get("filteredBrief")
+        if not isinstance(filtered, str) or not filtered.strip():
+            filtered = chunk
+        filtered_parts.append(filtered)
+    brief = pack_brief(pack)
+    cleaned_text = redact("\n".join(filtered_parts) if filtered_parts else brief, secret_values)
     if contains_secret(cleaned_text, secret_values):
         cleaned_text = redact(brief, secret_values)
     cleaned_pack, extra = redact_pack(pack)
@@ -246,12 +258,9 @@ def _student_note(
     user = (
         f"Name: {name}\n"
         f"Question: {question}\n"
-        f"Pack:\n{pack_brief(pack)}"
+        f"Pack:\n{pack_brief(pack, focus=name)}"
     )
-    try:
-        text = chat(config, config.sanitizer_model, STUDENT_SYSTEM, user, json_mode=True)
-    except OllamaError as exc:
-        raise AskError(str(exc), exc.code) from exc
+    text = _learn_chat(config, config.sanitizer_model, STUDENT_SYSTEM, user)
     try:
         proposed = _model_object(text, "learn_failed")
     except AskError:
@@ -282,12 +291,9 @@ def _teacher_check(
         f"Name: {name}\n"
         f"Question: {question}\n"
         f"Student note:\n{json.dumps(proposed, sort_keys=True)}\n"
-        f"Pack:\n{pack_brief(pack)}"
+        f"Pack:\n{pack_brief(pack, focus=name)}"
     )
-    try:
-        text = chat(config, config.overseer_model, TEACHER_SYSTEM, user, json_mode=True)
-    except OllamaError as exc:
-        raise AskError(str(exc), exc.code) from exc
+    text = _learn_chat(config, config.overseer_model, TEACHER_SYSTEM, user)
     try:
         checked = _model_object(text, "learn_failed")
     except AskError:

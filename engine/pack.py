@@ -277,5 +277,312 @@ def redact_pack(pack: dict) -> tuple[dict, list[str]]:
     return cleaned, secrets
 
 
-def pack_brief(pack: dict) -> str:
-    return json.dumps(pack, indent=2, sort_keys=True)
+# Typical local Ollama slots are 4096 tokens. Stay well under that for one Learn request.
+LEARN_CONTEXT_TOKENS = 4096
+LEARN_PROMPT_TOKEN_LIMIT = 2800
+LEARN_BRIEF_TOKEN_LIMIT = 1600
+
+
+def estimate_tokens(text: str) -> int:
+    """Conservative local token count. Engine does not bundle a tokenizer."""
+    if not isinstance(text, str) or not text:
+        return 0
+    return max(len(text.split()), (len(text) + 2) // 3)
+
+
+def clip_text(text: str, token_limit: int) -> str:
+    if estimate_tokens(text) <= token_limit:
+        return text
+    note = "\n[brief truncated to stay inside a local context]"
+    budget = max(1, token_limit - estimate_tokens(note))
+    low = 0
+    high = len(text)
+    best = ""
+    while low <= high:
+        mid = (low + high) // 2
+        candidate = text[:mid]
+        if estimate_tokens(candidate) <= budget:
+            best = candidate
+            low = mid + 1
+        else:
+            high = mid - 1
+    return best.rstrip() + note
+
+
+def fit_learn_user(system: str, user: str) -> str:
+    budget = LEARN_PROMPT_TOKEN_LIMIT - estimate_tokens(system)
+    return clip_text(user, max(64, budget))
+
+
+def learn_prompt_tokens(system: str, user: str) -> int:
+    return estimate_tokens(system) + estimate_tokens(user)
+
+
+def _cite_text(citations: Any) -> str:
+    parts: list[str] = []
+    if not isinstance(citations, list):
+        return ""
+    for citation in citations[:4]:
+        if not isinstance(citation, dict):
+            continue
+        path = str(citation.get("path") or "").strip()
+        line = citation.get("line")
+        if path and isinstance(line, int):
+            parts.append(f"{path}:{line}")
+    return ", ".join(parts)
+
+
+def _focus_names(focus: str | None) -> set[str]:
+    if not focus:
+        return set()
+    names = {focus.strip()}
+    if "->" in focus:
+        left, right = focus.split("->", 1)
+        names.add(left.strip())
+        names.add(right.strip())
+    return {name for name in names if name}
+
+
+def _matches_focus(value: str, names: set[str]) -> bool:
+    if not names:
+        return False
+    lowered = value.lower()
+    return any(name.lower() == lowered or name.lower() in lowered for name in names)
+
+
+def _header_lines(pack: dict) -> list[str]:
+    return [
+        f"Learning pack for {pack.get('project') or 'Local project'}",
+        f"Key: {pack.get('projectKey') or ''}",
+        f"Revision: {pack.get('revision') or ''}",
+        f"Partial: {bool(pack.get('partial'))}",
+        (
+            "Counts: "
+            f"entities {len(pack.get('entities') or [])}, "
+            f"links {len(pack.get('links') or [])}, "
+            f"features {len(pack.get('features') or [])}, "
+            f"docs {len(pack.get('docs') or [])}, "
+            f"domain {len(pack.get('domain') or [])}, "
+            f"tickets {len(pack.get('tickets') or [])}"
+        ),
+    ]
+
+
+def _list_block(title: str, items: list[str], limit: int) -> list[str]:
+    chosen = [item for item in items if item][:limit]
+    if not chosen:
+        return []
+    return [title, *[f"- {item}" for item in chosen]]
+
+
+def _entity_lines(entity: dict, detailed: bool) -> list[str]:
+    name = str(entity.get("name") or "")
+    kind = str(entity.get("kind") or "entity")
+    area = str(entity.get("area") or "")
+    label = f"- {name} ({kind}" + (f", {area}" if area else "") + ")"
+    if not detailed:
+        cites = _cite_text(entity.get("citations"))
+        return [label + (f" cite {cites}" if cites else "")]
+    lines = [label]
+    facts = [str(item) for item in (entity.get("facts") or []) if item][:3]
+    if facts:
+        lines.append("  facts: " + "; ".join(facts))
+    cites = _cite_text(entity.get("citations"))
+    if cites:
+        lines.append("  cite: " + cites)
+    return lines
+
+
+def _link_line(link: dict, detailed: bool) -> str:
+    line = f"- {link.get('from')} -> {link.get('to')} ({link.get('kind') or 'link'})"
+    if detailed:
+        cites = _cite_text(link.get("citations"))
+        if cites:
+            line += f" cite {cites}"
+    return line
+
+
+def _named_item_lines(item: dict, title_key: str, detailed: bool) -> list[str]:
+    title = str(item.get(title_key) or item.get("name") or item.get("id") or "")
+    if not title:
+        return []
+    if not detailed:
+        cites = _cite_text(item.get("citations"))
+        return [f"- {title}" + (f" cite {cites}" if cites else "")]
+    lines = [f"- {title}"]
+    facts = [str(fact) for fact in (item.get("facts") or []) if fact][:2]
+    if facts:
+        lines.append("  facts: " + "; ".join(facts))
+    cites = _cite_text(item.get("citations"))
+    if cites:
+        lines.append("  cite: " + cites)
+    return lines
+
+
+def _append_limited(lines: list[str], extra: list[str], token_limit: int) -> bool:
+    candidate = "\n".join([*lines, *extra])
+    if estimate_tokens(candidate) > token_limit:
+        return False
+    lines.extend(extra)
+    return True
+
+
+def pack_brief(pack: dict, focus: str | None = None) -> str:
+    names = _focus_names(focus)
+    lines = _header_lines(pack)
+    _append_limited(lines, _list_block("Scan limits:", list(pack.get("scanLimits") or []), 6), LEARN_BRIEF_TOKEN_LIMIT)
+    _append_limited(lines, _list_block("Unknowns:", list(pack.get("unknowns") or []), 8), LEARN_BRIEF_TOKEN_LIMIT)
+
+    entities = [item for item in (pack.get("entities") or []) if isinstance(item, dict)]
+    focused_entities = [item for item in entities if _matches_focus(str(item.get("name") or ""), names)]
+    other_entities = [item for item in entities if item not in focused_entities]
+    if focused_entities or other_entities:
+        _append_limited(lines, ["Entities:"], LEARN_BRIEF_TOKEN_LIMIT)
+    for entity in focused_entities:
+        if not _append_limited(lines, _entity_lines(entity, True), LEARN_BRIEF_TOKEN_LIMIT):
+            break
+    remaining_detailed = 8 if not names else 3
+    for entity in other_entities:
+        detailed = remaining_detailed > 0
+        if not _append_limited(lines, _entity_lines(entity, detailed), LEARN_BRIEF_TOKEN_LIMIT):
+            break
+        if detailed:
+            remaining_detailed -= 1
+
+    links = [item for item in (pack.get("links") or []) if isinstance(item, dict)]
+    focused_links = [
+        item
+        for item in links
+        if _matches_focus(str(item.get("from") or ""), names) or _matches_focus(str(item.get("to") or ""), names)
+    ]
+    other_links = [item for item in links if item not in focused_links]
+    if focused_links or other_links:
+        _append_limited(lines, ["Links:"], LEARN_BRIEF_TOKEN_LIMIT)
+    for link in [*focused_links, *other_links]:
+        detailed = link in focused_links or not names
+        if not _append_limited(lines, [_link_line(link, detailed)], LEARN_BRIEF_TOKEN_LIMIT):
+            break
+
+    for title, key, title_key in (
+        ("Features:", "features", "name"),
+        ("Docs:", "docs", "heading"),
+        ("Tickets:", "tickets", "title"),
+    ):
+        items = [item for item in (pack.get(key) or []) if isinstance(item, dict)]
+        if not items:
+            continue
+        _append_limited(lines, [title], LEARN_BRIEF_TOKEN_LIMIT)
+        for item in items:
+            blob = json.dumps(item, ensure_ascii=True)
+            detailed = (not names) or any(name.lower() in blob.lower() for name in names)
+            if not _append_limited(lines, _named_item_lines(item, title_key, detailed), LEARN_BRIEF_TOKEN_LIMIT):
+                break
+
+    domain_items = [item for item in (pack.get("domain") or []) if isinstance(item, dict)]
+    if domain_items:
+        _append_limited(lines, ["Domain:"], LEARN_BRIEF_TOKEN_LIMIT)
+        for item in domain_items:
+            label = " / ".join(
+                part for part in (str(item.get("domain") or ""), str(item.get("event") or ""), str(item.get("after") or "")) if part
+            )
+            cites = _cite_text(item.get("citations"))
+            line = f"- {label}" + (f" cite {cites}" if cites else "")
+            if not _append_limited(lines, [line], LEARN_BRIEF_TOKEN_LIMIT):
+                break
+
+    return clip_text("\n".join(lines), LEARN_BRIEF_TOKEN_LIMIT)
+
+
+def _full_brief_sections(pack: dict) -> list[tuple[str, list[str]]]:
+    return [
+        ("Scan limits:", [f"- {item}" for item in (pack.get("scanLimits") or []) if item]),
+        ("Unknowns:", [f"- {item}" for item in (pack.get("unknowns") or []) if item]),
+        (
+            "Entities:",
+            [
+                "\n".join(_entity_lines(item, True))
+                for item in (pack.get("entities") or [])
+                if isinstance(item, dict) and item.get("name")
+            ],
+        ),
+        (
+            "Links:",
+            [_link_line(item, True) for item in (pack.get("links") or []) if isinstance(item, dict)],
+        ),
+        (
+            "Features:",
+            [
+                "\n".join(_named_item_lines(item, "name", True))
+                for item in (pack.get("features") or [])
+                if isinstance(item, dict)
+            ],
+        ),
+        (
+            "Docs:",
+            [
+                "\n".join(_named_item_lines(item, "heading", True))
+                for item in (pack.get("docs") or [])
+                if isinstance(item, dict)
+            ],
+        ),
+        (
+            "Tickets:",
+            [
+                "\n".join(_named_item_lines(item, "title", True))
+                for item in (pack.get("tickets") or [])
+                if isinstance(item, dict)
+            ],
+        ),
+        (
+            "Domain:",
+            [
+                "- "
+                + " / ".join(
+                    part
+                    for part in (
+                        str(item.get("domain") or ""),
+                        str(item.get("event") or ""),
+                        str(item.get("after") or ""),
+                    )
+                    if part
+                )
+                + (f" cite {_cite_text(item.get('citations'))}" if _cite_text(item.get("citations")) else "")
+                for item in (pack.get("domain") or [])
+                if isinstance(item, dict)
+            ],
+        ),
+    ]
+
+
+def _complete_brief(pack: dict) -> str:
+    lines = _header_lines(pack)
+    for title, rows in _full_brief_sections(pack):
+        if rows:
+            lines.append(title)
+            lines.extend(rows)
+    return "\n".join(lines)
+
+
+def pack_brief_chunks(pack: dict) -> list[str]:
+    """Split a long pack into sanitizer-sized briefs. Each chunk stays under the brief budget."""
+    complete = _complete_brief(pack)
+    if estimate_tokens(complete) <= LEARN_BRIEF_TOKEN_LIMIT:
+        return [complete]
+
+    header = "\n".join(_header_lines(pack))
+    chunks: list[str] = []
+    current = [header, "Sanitizer slice:"]
+    for title, rows in _full_brief_sections(pack):
+        if not rows:
+            continue
+        pending = [title, *rows]
+        for row in pending:
+            trial = "\n".join([*current, row])
+            if estimate_tokens(trial) > LEARN_BRIEF_TOKEN_LIMIT and len(current) > 2:
+                chunks.append(clip_text("\n".join(current), LEARN_BRIEF_TOKEN_LIMIT))
+                current = [header, "Sanitizer slice:", title, row] if row != title else [header, "Sanitizer slice:", row]
+            else:
+                current.append(row)
+    if len(current) > 2:
+        chunks.append(clip_text("\n".join(current), LEARN_BRIEF_TOKEN_LIMIT))
+    return chunks or [clip_text(complete, LEARN_BRIEF_TOKEN_LIMIT)]

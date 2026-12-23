@@ -95,7 +95,22 @@ def require_model(config: EngineConfig, model: str) -> None:
         )
 
 
-def chat(config: EngineConfig, model: str, system: str, user: str, json_mode: bool = False) -> str:
+def _ollama_error_message(exc: HttpError) -> str:
+    message = str(exc)
+    detail = (exc.body or "").strip()
+    if detail:
+        return f"{message}: {detail}"
+    return message
+
+
+def chat(
+    config: EngineConfig,
+    model: str,
+    system: str,
+    user: str,
+    json_mode: bool = False,
+    think: bool | None = None,
+) -> str:
     require_model(config, model)
     payload: dict = {
         "model": model,
@@ -107,6 +122,8 @@ def chat(config: EngineConfig, model: str, system: str, user: str, json_mode: bo
     }
     if json_mode:
         payload["format"] = "json"
+    if think is not None:
+        payload["think"] = bool(think)
     try:
         response = post_json(f"{config.ollama_url}/api/chat", payload, timeout=120.0)
     except HttpError as exc:
@@ -116,7 +133,7 @@ def chat(config: EngineConfig, model: str, system: str, user: str, json_mode: bo
                 f"Local Ollama model {model} is missing. Engine does not fall back to an API model.",
                 code="missing_local_model",
             ) from exc
-        raise OllamaError(str(exc), code="ollama_error") from exc
+        raise OllamaError(_ollama_error_message(exc), code="ollama_error") from exc
     message = response.get("message") or {}
     content = message.get("content") if isinstance(message, dict) else None
     if not isinstance(content, str) or not content.strip():
