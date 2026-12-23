@@ -5,6 +5,11 @@ from __future__ import annotations
 from engine.config import EngineConfig
 from engine.httpjson import HttpError, get_json, post_json
 
+# Per /api/chat wait. 120s ended a slow local Qwen Learn chat on Windows
+# (qwen3:0.6b sanitizer, qwen3.5:2b overseer, Ollama 0.40.25). 300s covers
+# cold load plus JSON generation on a 0.6B/2B tag while still bounding a stuck call.
+CHAT_TIMEOUT = 300.0
+
 
 class OllamaError(Exception):
     def __init__(self, message: str, code: str = "ollama_error"):
@@ -125,7 +130,7 @@ def chat(
     if think is not None:
         payload["think"] = bool(think)
     try:
-        response = post_json(f"{config.ollama_url}/api/chat", payload, timeout=120.0)
+        response = post_json(f"{config.ollama_url}/api/chat", payload, timeout=CHAT_TIMEOUT)
     except HttpError as exc:
         body = (exc.body or "").lower()
         if exc.status == 404 or "not found" in body:

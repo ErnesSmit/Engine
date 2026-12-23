@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from typing import Any
 
 from engine.api import ApiError, send_sanitized
@@ -39,6 +40,8 @@ LEARN_ASK_SCHEMA = "engine.learn.ask.v1"
 NOTES_SCHEMA = "engine.notes.v1"
 LEARN_RESULT_SCHEMA = "engine.learn.result.v1"
 LEARN_ASK_RESULT_SCHEMA = "engine.learn.ask.result.v1"
+LEARN_PROGRESS_SCHEMA = "engine.learn.progress.v1"
+LEARN_PROGRESS_PREFIX = "engine.learn.progress "
 
 MAX_ENTITIES = 8
 MAX_LINKS = 8
@@ -202,6 +205,54 @@ def _require_local(config: EngineConfig) -> None:
         raise AskError(str(exc), exc.code) from exc
 
 
+class _LearnProgress:
+    """Machine-readable Learn progress on stderr. Stdout stays the final JSON."""
+
+    def __init__(self, total: int):
+        self.total = max(0, int(total))
+        self.completed = 0
+        self.step = 0
+
+    def begin(self, label: str) -> None:
+        self.step = min(self.total, self.completed + 1) if self.total else 0
+        self._emit(label)
+
+    def finish_unit(self) -> None:
+        if self.completed < self.total:
+            self.completed += 1
+
+    def done(self, label: str = "Learn finished") -> None:
+        self.completed = self.total
+        self.step = self.total
+        self._emit(label)
+
+    def _emit(self, label: str) -> None:
+        document = {
+            "schema": LEARN_PROGRESS_SCHEMA,
+            "step": self.step,
+            "completed": self.completed,
+            "total": self.total,
+            "label": label,
+        }
+        line = LEARN_PROGRESS_PREFIX + json.dumps(document, sort_keys=True, separators=(",", ":"))
+        print(line, file=sys.stderr, flush=True)
+
+
+def _learn_question_count(pack: dict) -> int:
+    asked = 0
+    for _entity in list(pack.get("entities") or [])[:MAX_ENTITIES]:
+        for _question in ENTITY_QUESTIONS:
+            if asked >= MAX_QUESTIONS:
+                return asked
+            asked += 1
+    for _link in list(pack.get("links") or [])[:MAX_LINKS]:
+        for _question in LINK_QUESTIONS:
+            if asked >= MAX_QUESTIONS:
+                return asked
+            asked += 1
+    return asked
+
+
 def _learn_chat(config: EngineConfig, model: str, system: str, user: str) -> str:
     try:
         return chat(
@@ -216,18 +267,27 @@ def _learn_chat(config: EngineConfig, model: str, system: str, user: str) -> str
         raise AskError(str(exc), exc.code) from exc
 
 
-def _sanitize_pack(config: EngineConfig, pack: dict) -> tuple[dict, str, list[str]]:
+def _sanitize_pack(
+    config: EngineConfig,
+    pack: dict,
+    progress: _LearnProgress | None = None,
+) -> tuple[dict, str, list[str]]:
     encoded = json.dumps(pack, ensure_ascii=True)
     secret_values = find_secret_values(encoded)
     chunks = pack_brief_chunks(pack)
     filtered_parts: list[str] = []
-    for chunk in chunks:
+    chunk_total = len(chunks)
+    for index, chunk in enumerate(chunks, start=1):
+        if progress is not None:
+            progress.begin(f"Sanitize chunk {index} of {chunk_total}")
         sanitize_text = _learn_chat(config, config.sanitizer_model, SANITIZE_SYSTEM, chunk)
         sanitized = _model_object(sanitize_text, "sanitize_failed")
         filtered = sanitized.get("filteredBrief")
         if not isinstance(filtered, str) or not filtered.strip():
             filtered = chunk
         filtered_parts.append(filtered)
+        if progress is not None:
+            progress.finish_unit()
     brief = pack_brief(pack)
     cleaned_text = redact("\n".join(filtered_parts) if filtered_parts else brief, secret_values)
     if contains_secret(cleaned_text, secret_values):
@@ -337,7 +397,10 @@ def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
     loaded = _load(config)
     _require_local(loaded)
     pack = request["pack"]
-    cleaned, brief, secret_values = _sanitize_pack(loaded, pack)
+    chunk_count = len(pack_brief_chunks(pack))
+    question_total = _learn_question_count(pack)
+    progress = _LearnProgress(chunk_count + question_total)
+    cleaned, brief, secret_values = _sanitize_pack(loaded, pack, progress)
     store = load_store(cleaned["projectKey"])
     store["project"] = cleaned["project"]
     mark_stale(store, cleaned["revision"])
@@ -361,8 +424,10 @@ def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
                 not_yet.append(f"{name}: {question}")
                 continue
             asked += 1
+            progress.begin(f"Question {asked} of {question_total}: {name}")
             proposed = _student_note(loaded, cleaned, name, question, secret_values)
             checked = _teacher_check(loaded, cleaned, name, question, proposed, secret_values)
+            progress.finish_unit()
             note = {
                 "id": note_id(cleaned["projectKey"], name, question, cleaned["revision"]),
                 "name": name,
@@ -397,8 +462,10 @@ def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
                 not_yet.append(f"{name}: {question}")
                 continue
             asked += 1
+            progress.begin(f"Question {asked} of {question_total}: {name}")
             proposed = _student_note(loaded, cleaned, name, question, secret_values)
             checked = _teacher_check(loaded, cleaned, name, question, proposed, secret_values)
+            progress.finish_unit()
             note = {
                 "id": note_id(cleaned["projectKey"], name, question, cleaned["revision"]),
                 "name": name,
@@ -467,6 +534,7 @@ def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
     encoded = json.dumps(document)
     if contains_secret(encoded, secret_values):
         raise AskError("Learn result still contained secret material.", "sanitize_failed")
+    progress.done()
     return document
 
 

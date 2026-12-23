@@ -34,6 +34,8 @@ def post_json(
         raise HttpError(f"HTTP {exc.code} from {url}", status=exc.code, body=err_body) from exc
     except urllib.error.URLError as exc:
         raise HttpError(f"Could not reach {url}: {exc.reason}") from exc
+    except TimeoutError as exc:
+        raise HttpError(f"Timed out waiting for {url}") from exc
     if not body.strip():
         return {}
     try:
@@ -55,6 +57,8 @@ def get_json(url: str, timeout: float = 10.0) -> dict[str, Any]:
         raise HttpError(f"HTTP {exc.code} from {url}", status=exc.code, body=err_body) from exc
     except urllib.error.URLError as exc:
         raise HttpError(f"Could not reach {url}: {exc.reason}") from exc
+    except TimeoutError as exc:
+        raise HttpError(f"Timed out waiting for {url}") from exc
     try:
         parsed = json.loads(body)
     except json.JSONDecodeError as exc:
