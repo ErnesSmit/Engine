@@ -56,6 +56,47 @@ def chat_router(payload: dict) -> str:
     messages = payload.get("messages") or []
     system = messages[0]["content"] if messages else ""
     user = messages[1]["content"] if len(messages) > 1 else ""
+    if "local student" in system:
+        citation = {"path": "src/Supplier.cs", "line": 12}
+        if "Order.cs" in user:
+            citation = {"path": "src/Order.cs", "line": 8}
+        name = "Supplier"
+        if "Name: Supplier -> Order" in user:
+            name = "Supplier -> Order"
+        elif "Name: Order" in user:
+            name = "Order"
+        return json.dumps(
+            {
+                "claim": f"{name} is cited in the synthetic pack.",
+                "citations": [citation],
+                "hypothesis": False,
+                "unknown": False,
+            }
+        )
+    if "local teacher" in system:
+        citation = {"path": "src/Supplier.cs", "line": 12}
+        if "src/Order.cs" in user and "Supplier -> Order" in user:
+            citation = {"path": "src/Supplier.cs", "line": 12}
+        keep = "src/Supplier.cs" in user or "src/Order.cs" in user
+        return json.dumps(
+            {
+                "keep": keep,
+                "claim": "Cited synthetic claim.",
+                "citations": [citation] if keep else [],
+                "hypothesis": False,
+                "unknown": not keep,
+                "reason": "citation in pack" if keep else "uncited",
+            }
+        )
+    if "answering one project question" in system:
+        return json.dumps(
+            {
+                "answer": "Cited synthetic answer.",
+                "citations": [{"path": "src/Supplier.cs", "line": 12}],
+                "unknowns": [],
+                "reused": True,
+            }
+        )
     if model == SANITIZER:
         # Worst case: a weak sanitizer echoes the payload. Engine must still redact.
         return json.dumps(
@@ -100,7 +141,7 @@ class EngineCliTests(unittest.TestCase):
     def test_version(self):
         result = run_engine(["--version"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "Engine 0.2.0")
+        self.assertEqual(result.stdout.strip(), "Engine 0.3.0")
 
     def test_runtime_identity(self):
         result = run_engine(["--runtime-identity"])
@@ -108,7 +149,7 @@ class EngineCliTests(unittest.TestCase):
         document = json.loads(result.stdout)
         self.assertEqual(document["schema"], "engine.identity.v1")
         self.assertEqual(document["tool"], "engine")
-        self.assertEqual(document["version"], "0.2.0")
+        self.assertEqual(document["version"], "0.3.0")
         self.assertEqual(document["product"], "Engine")
 
 
@@ -356,6 +397,233 @@ class EngineSetupTests(unittest.TestCase):
         document = json.loads(result.stdout)
         self.assertFalse(document["needed"], document)
         self.assertEqual(document["reasons"], [])
+
+
+def sample_pack(secret: str | None = None) -> dict:
+    fact = "Supplier declares Id."
+    if secret:
+        fact = f"Supplier declares Id. api_key={secret}"
+    return {
+        "schema": "adapt.learning.pack.v1",
+        "project": "Synthetic Shop",
+        "projectKey": "synthetic-shop",
+        "revision": "REV1",
+        "partial": False,
+        "scanLimits": ["Static map only."],
+        "unknowns": ["Runtime order stayed unknown."],
+        "entities": [
+            {
+                "name": "Supplier",
+                "kind": "type",
+                "area": "Purchasing",
+                "facts": [fact],
+                "citations": [{"path": "src/Supplier.cs", "line": 12, "revision": "REV1"}],
+            },
+            {
+                "name": "Order",
+                "kind": "type",
+                "area": "Purchasing",
+                "facts": ["Order uses Supplier."],
+                "citations": [{"path": "src/Order.cs", "line": 8, "revision": "REV1"}],
+            },
+        ],
+        "links": [
+            {
+                "from": "Supplier",
+                "to": "Order",
+                "kind": "uses",
+                "citations": [{"path": "src/Supplier.cs", "line": 12, "revision": "REV1"}],
+            }
+        ],
+        "features": [
+            {
+                "name": "Purchasing",
+                "facts": ["Purchasing records suppliers."],
+                "citations": [{"path": "docs/Purchasing.md", "line": 3, "revision": "REV1"}],
+            }
+        ],
+        "docs": [
+            {
+                "heading": "Purchasing",
+                "facts": ["A supplier can be listed."],
+                "citations": [{"path": "docs/Purchasing.md", "line": 3, "revision": "REV1"}],
+            }
+        ],
+        "domain": [
+            {
+                "domain": "Purchasing",
+                "event": "SupplierListed",
+                "after": "",
+                "citations": [{"path": "docs/Purchasing.md", "line": 4, "revision": "REV1"}],
+            }
+        ],
+        "tickets": [
+            {
+                "id": "ADP-1",
+                "title": "Show supplier history",
+                "citations": [{"path": "docs/Purchasing.md", "line": 9, "revision": "REV1"}],
+            }
+        ],
+    }
+
+
+class EngineLearnTests(unittest.TestCase):
+    def setUp(self):
+        self.ollama = RecordingServer(ollama_handler([SANITIZER, OVERSEER], chat_router)).start()
+        self.api = RecordingServer(api_handler()).start()
+        self.temp = tempfile.TemporaryDirectory()
+        self.config_path = Path(self.temp.name) / "config.json"
+        write_config(self.config_path, self.ollama.url, self.api.url + "/v1/chat")
+        self.env = {
+            "ENGINE_CONFIG": str(self.config_path),
+            "ENGINE_TEST_API_KEY": "test-key-not-for-payload",
+        }
+
+    def tearDown(self):
+        self.ollama.stop()
+        self.api.stop()
+        self.temp.cleanup()
+
+    def learn(self, pack: dict, reviewed: bool = True, allow_api: bool = False):
+        body = json.dumps(
+            {
+                "schema": "engine.learn.v1",
+                "caller": "adapt",
+                "reviewed": reviewed,
+                "allowApi": allow_api,
+                "pack": pack,
+            }
+        )
+        result = run_engine(["learn"], stdin=body, env=self.env)
+        return result, json.loads(result.stdout)
+
+    def ask_about(self, question: str, allow_api: bool = False, name: str = "Supplier"):
+        body = json.dumps(
+            {
+                "schema": "engine.learn.ask.v1",
+                "caller": "adapt",
+                "projectKey": "synthetic-shop",
+                "question": question,
+                "name": name,
+                "allowApi": allow_api,
+                "pack": sample_pack(),
+            }
+        )
+        result = run_engine(["learn", "ask"], stdin=body, env=self.env)
+        return result, json.loads(result.stdout)
+
+    def store_text(self) -> str:
+        path = Path(self.temp.name) / "learning" / "synthetic-shop" / "store.json"
+        return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+    def test_reviewed_pack_writes_cited_entity_and_link_notes(self):
+        result, document = self.learn(sample_pack())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(document["ok"])
+        self.assertFalse(document["verified"])
+        self.assertEqual(document["route"], "local")
+        self.assertGreaterEqual(document["notes"], 2)
+        stored = json.loads(self.store_text())
+        names = {note["name"] for note in stored["notes"] if note.get("status") == "accepted"}
+        self.assertIn("Supplier", names)
+        self.assertIn("Supplier -> Order", names)
+        cited = [note for note in stored["notes"] if note.get("status") == "accepted"]
+        self.assertTrue(all(note.get("citations") for note in cited))
+        self.assertEqual(self.api.requests, [])
+        self.assertIn("models", document["hardware"])
+
+    def test_unreviewed_pack_does_not_learn(self):
+        result, document = self.learn(sample_pack(), reviewed=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(document["code"], "unreviewed_pack")
+        self.assertEqual(self.store_text(), "")
+
+    def test_learn_refuses_api_and_makes_no_api_call(self):
+        result, document = self.learn(sample_pack(), allow_api=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(document["code"], "api_not_allowed")
+        self.assertEqual(self.api.requests, [])
+
+    def test_local_only_learn_makes_no_api_model_call(self):
+        result, document = self.learn(sample_pack())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(document["route"], "local")
+        self.assertEqual(self.api.requests, [])
+        self.assertTrue(self.ollama.requests)
+
+    def test_planted_secret_stays_out_of_store_and_result(self):
+        result, document = self.learn(sample_pack(PLANTED_SECRET))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn(PLANTED_SECRET, json.dumps(document))
+        self.assertNotIn(PLANTED_SECRET, self.store_text())
+        self.assertEqual(self.api.requests, [])
+
+    def test_missing_local_model_fails_learn_without_api(self):
+        write_config(
+            self.config_path,
+            self.ollama.url,
+            self.api.url + "/v1/chat",
+            sanitizer="missing-sanitizer",
+        )
+        result, document = self.learn(sample_pack())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(document["code"], "missing_local_model")
+        self.assertEqual(self.api.requests, [])
+
+    def test_three_questions_return_citations_or_unknown(self):
+        learned, _ = self.learn(sample_pack())
+        self.assertEqual(learned.returncode, 0, learned.stdout + learned.stderr)
+        for question in (
+            "What does Supplier do?",
+            "What does the future look like for Supplier?",
+            "How do I improve Supplier?",
+        ):
+            result, document = self.ask_about(question)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(document["ok"])
+            self.assertFalse(document["verified"])
+            self.assertTrue(document["citations"] or document["unknowns"] or document["result"])
+            self.assertNotIn(PLANTED_SECRET, json.dumps(document))
+        missing, unknown = self.ask_about("What does MissingThing do?", name="MissingThing")
+        self.assertEqual(missing.returncode, 0, missing.stdout + missing.stderr)
+        self.assertTrue(unknown["unknowns"] or "unknown" in unknown["result"].lower())
+
+    def test_notes_can_be_corrected_and_listed(self):
+        learned, document = self.learn(sample_pack())
+        self.assertEqual(learned.returncode, 0, learned.stdout + learned.stderr)
+        stored = json.loads(self.store_text())
+        note_id = stored["notes"][0]["id"]
+        listed = run_engine(
+            ["notes"],
+            stdin=json.dumps(
+                {
+                    "schema": "engine.notes.v1",
+                    "caller": "adapt",
+                    "projectKey": "synthetic-shop",
+                    "action": "list",
+                }
+            ),
+            env=self.env,
+        )
+        self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
+        corrected = run_engine(
+            ["notes"],
+            stdin=json.dumps(
+                {
+                    "schema": "engine.notes.v1",
+                    "caller": "adapt",
+                    "projectKey": "synthetic-shop",
+                    "action": "correct",
+                    "id": note_id,
+                    "text": "Supplier is the cited purchasing type.",
+                }
+            ),
+            env=self.env,
+        )
+        self.assertEqual(corrected.returncode, 0, corrected.stdout + corrected.stderr)
+        notes = json.loads(corrected.stdout)["notes"]
+        self.assertEqual(notes[0]["correction"], "Supplier is the cited purchasing type.")
+        self.assertTrue(notes[0]["pinned"])
 
 
 if __name__ == "__main__":
