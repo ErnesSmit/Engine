@@ -238,6 +238,13 @@ class _LearnProgress:
         print(line, file=sys.stderr, flush=True)
 
 
+TOKEN_REPEAT_LIMIT = "token repeat limit reached"
+
+
+def _is_token_repeat_limit(exc: BaseException) -> bool:
+    return TOKEN_REPEAT_LIMIT in str(exc).lower()
+
+
 def _learn_question_count(pack: dict) -> int:
     asked = 0
     for _entity in list(pack.get("entities") or [])[:MAX_ENTITIES]:
@@ -254,17 +261,57 @@ def _learn_question_count(pack: dict) -> int:
 
 
 def _learn_chat(config: EngineConfig, model: str, system: str, user: str) -> str:
+    last: OllamaError | None = None
+    for attempt in range(2):
+        try:
+            return chat(
+                config,
+                model,
+                system,
+                fit_learn_user(system, user),
+                json_mode=True,
+                think=False,
+            )
+        except OllamaError as exc:
+            last = exc
+            if attempt == 0 and _is_token_repeat_limit(exc):
+                continue
+            raise AskError(str(exc), exc.code) from exc
+    assert last is not None
+    raise AskError(str(last), last.code) from last
+
+
+def _unknown_checked(secret_values: list[str]) -> dict:
+    return {
+        "keep": False,
+        "claim": "",
+        "citations": [],
+        "hypothesis": False,
+        "unknown": True,
+        "reason": redact("", secret_values),
+    }
+
+
+def _learn_checked_for_question(
+    config: EngineConfig,
+    pack: dict,
+    name: str,
+    question: str,
+    secret_values: list[str],
+) -> dict:
+    """Student then teacher. Token-repeat failures become an unknown note instead of aborting learn."""
     try:
-        return chat(
-            config,
-            model,
-            system,
-            fit_learn_user(system, user),
-            json_mode=True,
-            think=False,
-        )
-    except OllamaError as exc:
-        raise AskError(str(exc), exc.code) from exc
+        proposed = _student_note(config, pack, name, question, secret_values)
+    except AskError as exc:
+        if _is_token_repeat_limit(exc):
+            return _unknown_checked(secret_values)
+        raise
+    try:
+        return _teacher_check(config, pack, name, question, proposed, secret_values)
+    except AskError as exc:
+        if _is_token_repeat_limit(exc):
+            return _unknown_checked(secret_values)
+        raise
 
 
 def _sanitize_pack(
@@ -449,8 +496,7 @@ def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
                 progress.finish_unit()
                 covered.append(name)
                 continue
-            proposed = _student_note(loaded, cleaned, name, question, secret_values)
-            checked = _teacher_check(loaded, cleaned, name, question, proposed, secret_values)
+            checked = _learn_checked_for_question(loaded, cleaned, name, question, secret_values)
             progress.finish_unit()
             note = {
                 "id": note_id(cleaned["projectKey"], name, question, cleaned["revision"]),
@@ -491,8 +537,7 @@ def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
                 progress.finish_unit()
                 covered.append(name)
                 continue
-            proposed = _student_note(loaded, cleaned, name, question, secret_values)
-            checked = _teacher_check(loaded, cleaned, name, question, proposed, secret_values)
+            checked = _learn_checked_for_question(loaded, cleaned, name, question, secret_values)
             progress.finish_unit()
             note = {
                 "id": note_id(cleaned["projectKey"], name, question, cleaned["revision"]),
