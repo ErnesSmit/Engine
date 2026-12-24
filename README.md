@@ -1,6 +1,6 @@
 # Engine
 
-Engine 0.3.6 is a local backend. ADAPT is the orchestrator and the front door. A caller, usually ADAPT, asks Engine. Engine answers that caller.
+Engine 0.3.7 is a local backend. ADAPT is the orchestrator and the front door. A caller, usually ADAPT, asks Engine. Engine answers that caller.
 
 Engine sanitizes with a small local model on Ollama, oversees with a larger local model on Ollama, finishes easy work on the machine, and may send only a sanitized remainder to the API provider named in Engine config when the ask allows it. Engine output is unverified advice. Forge, Survey, and Ship keep their own claims.
 
@@ -21,7 +21,7 @@ python3 -m engine --version
 python3 -m engine --runtime-identity
 ```
 
-`--version` prints `Engine 0.3.6`. `--runtime-identity` prints `engine.identity.v1` JSON, including the version, so a caller can check the installed copy.
+`--version` prints `Engine 0.3.7`. `--runtime-identity` prints `engine.identity.v1` JSON, including the version, so a caller can check the installed copy.
 
 From this checkout, run those commands in the repository root. Set `PYTHONPATH` to the repository root if the package is not otherwise on the path:
 
@@ -106,7 +106,7 @@ Engine sanitizes, oversees, finishes locally and/or sends the sanitized remainde
 {
   "schema": "engine.result.v1",
   "ok": true,
-  "engineVersion": "0.3.6",
+  "engineVersion": "0.3.7",
   "caller": "adapt",
   "verified": false,
   "advice": true,
@@ -122,11 +122,11 @@ A failed ask still prints result JSON, with `ok` false and a `code` such as `mis
 
 ## Learning
 
-Learning starts only when a caller sends a reviewed evidence pack. Engine sanitizes the pack, runs a cited student-teacher loop with the sanitizer and overseer the user already chose, and stores cited notes beside Engine config under the private `learning` folder. Model weights stay unchanged. Learning stays local-only. A later question about X may use an API remainder only when that ask allows it.
+Learning starts only when a caller sends a reviewed evidence pack. Engine sanitizes the pack, builds questions from that pack's names, facts, links, and visible gaps, and runs a cited student-teacher loop with the sanitizer and overseer the user already chose. A current kept cited note or a saved correction is skipped. After a thin keep or an unknown, Engine may ask one follow-up that can include a short redacted cited-line excerpt. Engine stores cited notes beside Engine config under the private `learning` folder. Model weights stay unchanged. Learning stays local-only. A later question about X may use an API remainder only when that ask allows it.
 
 Learn `/api/chat` calls send `think: false`. Each sanitizer or overseer Learn prompt stays well under a typical 4096-token local context. Engine shortens the pack brief, and splits a sanitizer pass when one brief would still be too long. Each Ollama chat waits up to **300 seconds**. That bound covers a slow local Qwen chat on Windows with Ollama 0.40.25 (`qwen3:0.6b` sanitizer, `qwen3.5:2b` overseer), including cold load and JSON generation. When Ollama returns an error body, Engine includes that text after the HTTP status line. If a Learn chat times out or Ollama reports another chat error, Engine retries that chat once. A timeout or other chat error that still fails on a question stores an unknown note, the learn continues, and Engine saves notes at the end. `learn ask` is one question: Engine retries that chat once, then returns the error. Ollama unreachable, a missing local model, bad Engine config, and a sanitize failure after the retry still stop the learn.
 
-A kept note needs the teacher to say keep and citations that are already in the pack. A citation `line` may be a JSON integer or a digit string; Engine stores the integer. A student `unknown` flag does not drop a teacher-kept cited note. An unknown note keeps a short `reason`: `chat failed after retry`, `student JSON unusable`, `citations not in pack`, `student unknown`, `teacher keep false`, or `teacher JSON unusable`. Clearing the unknown claim and citations does not clear that reason.
+A kept note needs the teacher `keep` value to be the JSON boolean `true` and citations that are already in the pack. A citation `line` may be a JSON integer or a digit string; Engine stores the integer. A student `unknown` flag does not drop a teacher-kept cited note. A later unknown for the same name, question, and revision does not overwrite a current accepted cited note. An unknown note keeps a short `reason`: `chat failed after retry`, `student JSON unusable`, `citations not in pack`, `student unknown`, `teacher keep false`, or `teacher JSON unusable`. Clearing the unknown claim and citations does not clear that reason.
 
 While a learn runs, Engine writes one machine-readable progress line to stderr after each sanitize chunk starts and after each question starts, plus a final finished line. Stdout stays the final JSON. A parent process can show a bar from these lines. Each line is:
 
@@ -136,7 +136,7 @@ engine.learn.progress {"completed":0,"label":"Sanitize chunk 1 of 1","schema":"e
 
 `step` is the current 1-based unit. `completed` is how many units have finished. `total` is sanitize chunks plus the questions this learn will ask. `label` is a short description such as `Sanitize chunk 1 of 3` or `Question 4 of 20: Supplier`. The prefix `engine.learn.progress ` marks the line. Compact JSON uses sorted keys.
 
-The store cites ADAPT records. It does not copy tickets. Notes are bounded per project. Pinned notes and corrections stay. A correction saved on an unknown note is reused by a later ask, and a later learn keeps that correction. A later learn on a new scan revision marks older unpinned notes stale.
+The store cites ADAPT records. It does not copy tickets. Notes are bounded per project. Pinned notes and corrections stay. A correction saved on an unknown note is reused by a later ask, and a later learn keeps that correction and skips that question. A later learn also skips a current kept cited note. A later learn on a new scan revision marks older unpinned notes stale.
 
 `engine models` still lists loopback Ollama tags and sizes only. That reading does not choose a 0.5B, 2B, or 4B tag.
 
@@ -150,4 +150,4 @@ ADAPT Scout, Doctor, Parcel, Codex, Forge investigate/design/verify, and Survey 
 python3 -m unittest discover -s tests -v
 ```
 
-The tests use synthetic payloads and loopback fakes. They check that a planted secret does not appear in a captured API payload, that a local-only ask makes no API model call, and that a missing local model fails the ask without calling another provider. Learning tests check cited notes, the three questions about X, that a planted secret stays out of the store, that a local-only learn makes no API model call, that each Ollama chat waits 300 seconds, that learn progress lines stay on stderr, that a timeout or other Ollama chat error on one question retries once and then continues, that unreachable Ollama and a sanitize failure still stop the learn, that a correction on an unknown note is returned by ask and kept by a later learn, that unknown notes keep a short reject reason, that digit-string citation lines are stored as integers, and that a teacher-kept cited note stays kept when the student marked unknown.
+The tests use synthetic payloads and loopback fakes. They check that a planted secret does not appear in a captured API payload, that a local-only ask makes no API model call, and that a missing local model fails the ask without calling another provider. Learning tests check cited notes, the three questions about X, that a planted secret stays out of the store, that a local-only learn makes no API model call, that each Ollama chat waits 300 seconds, that learn progress lines stay on stderr, that a timeout or other Ollama chat error on one question retries once and then continues, that unreachable Ollama and a sanitize failure still stop the learn, that a correction on an unknown note is returned by ask and kept by a later learn, that unknown notes keep a short reject reason, that digit-string citation lines are stored as integers, that a teacher-kept cited note stays kept when the student marked unknown, that Learn builds questions from the pack, that a later learn skips kept cited notes, that teacher keep must be a JSON boolean, that a later unknown does not overwrite an accepted cited note, and that a follow-up may use a redacted cited-line excerpt.

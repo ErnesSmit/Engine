@@ -219,8 +219,74 @@ def parse_pack(raw: Any) -> dict:
         "domain": domain[:32],
         "tickets": tickets[:24],
         "guides": [],
+        "surface": _surface(raw.get("surface")),
+        "citedLines": _cited_lines(raw.get("citedLines")),
     }
     return pack
+
+
+def _surface(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        text = _text(raw, 200)
+        return [text] if text else []
+    found: list[str] = []
+    for item in raw:
+        text = _text(item, 200)
+        if text:
+            found.append(text)
+    return found[:12]
+
+
+def _cited_lines(raw: Any) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    found: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        path = _text(item.get("path"), 240)
+        line = item.get("line")
+        text = _text(item.get("text"), 240)
+        if not path or not isinstance(line, int) or line < 1 or not text:
+            continue
+        found.append({"path": path, "line": line, "text": text})
+        if len(found) >= 80:
+            break
+    return found
+
+
+def cited_line_excerpts(pack: dict, name: str = "", citations: list[dict] | None = None) -> list[str]:
+    """Short cited-line excerpts already attached to the pack. Not a source body."""
+    wanted: set[tuple[str, int]] = set()
+    for citation in citations or []:
+        if isinstance(citation, dict) and citation.get("path") and isinstance(citation.get("line"), int):
+            wanted.add((str(citation["path"]), int(citation["line"])))
+    if name:
+        for key in ("entities", "links", "features", "docs", "domain", "tickets"):
+            for item in pack.get(key) or []:
+                if not isinstance(item, dict):
+                    continue
+                blob = json.dumps(item, ensure_ascii=True).lower()
+                if name.lower() not in blob and str(item.get("name") or "").lower() != name.lower():
+                    continue
+                for citation in item.get("citations") or []:
+                    if isinstance(citation, dict) and citation.get("path") and isinstance(citation.get("line"), int):
+                        wanted.add((str(citation["path"]), int(citation["line"])))
+    excerpts: list[str] = []
+    for item in pack.get("citedLines") or []:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "")
+        line = item.get("line")
+        text = str(item.get("text") or "").strip()
+        if not path or not isinstance(line, int) or not text:
+            continue
+        if wanted and (path, line) not in wanted:
+            continue
+        excerpts.append(f"{path}:{line} {text}")
+        if len(excerpts) >= 6:
+            break
+    return excerpts
 
 
 def citation_index(pack: dict) -> set[tuple[str, int]]:
@@ -351,7 +417,7 @@ def _matches_focus(value: str, names: set[str]) -> bool:
 
 
 def _header_lines(pack: dict) -> list[str]:
-    return [
+    lines = [
         f"Learning pack for {pack.get('project') or 'Local project'}",
         f"Key: {pack.get('projectKey') or ''}",
         f"Revision: {pack.get('revision') or ''}",
@@ -366,6 +432,11 @@ def _header_lines(pack: dict) -> list[str]:
             f"tickets {len(pack.get('tickets') or [])}"
         ),
     ]
+    surface = [str(item) for item in (pack.get("surface") or []) if item][:8]
+    if surface:
+        lines.append("Surface:")
+        lines.extend(f"- {item}" for item in surface)
+    return lines
 
 
 def _list_block(title: str, items: list[str], limit: int) -> list[str]:
