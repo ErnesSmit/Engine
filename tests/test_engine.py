@@ -12,13 +12,8 @@ from pathlib import Path
 
 from engine.ask import SANITIZE_SYSTEM
 from engine.learn import (
-    ENTITY_QUESTIONS,
-    LINK_QUESTIONS,
     LEARN_PROGRESS_PREFIX,
     LEARN_PROGRESS_SCHEMA,
-    MAX_ENTITIES,
-    MAX_LINKS,
-    MAX_QUESTIONS,
     REASON_CHAT_FAILED,
     REASON_CITATIONS,
     REASON_STUDENT_JSON,
@@ -27,6 +22,7 @@ from engine.learn import (
     REASON_TEACHER_KEEP,
     STUDENT_SYSTEM,
     TEACHER_SYSTEM,
+    build_learn_questions,
 )
 from engine.ollama import CHAT_TIMEOUT
 from engine.pack import (
@@ -169,7 +165,7 @@ class EngineCliTests(unittest.TestCase):
     def test_version(self):
         result = run_engine(["--version"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "Engine 0.3.6")
+        self.assertEqual(result.stdout.strip(), "Engine 0.3.7")
 
     def test_runtime_identity(self):
         result = run_engine(["--runtime-identity"])
@@ -177,7 +173,7 @@ class EngineCliTests(unittest.TestCase):
         document = json.loads(result.stdout)
         self.assertEqual(document["schema"], "engine.identity.v1")
         self.assertEqual(document["tool"], "engine")
-        self.assertEqual(document["version"], "0.3.6")
+        self.assertEqual(document["version"], "0.3.7")
         self.assertEqual(document["product"], "Engine")
 
 
@@ -779,9 +775,9 @@ class EngineLearnTests(unittest.TestCase):
             self.assertLess(learn_prompt_tokens(SANITIZE_SYSTEM, chunk), LEARN_PROMPT_TOKEN_LIMIT)
             self.assertLess(learn_prompt_tokens(SANITIZE_SYSTEM, chunk), LEARN_CONTEXT_TOKENS)
         focused = pack_brief(parsed, focus="Supplier")
-        student_user = f"Name: Supplier\nQuestion: What is this entity, area, or feature?\nPack:\n{focused}"
+        student_user = f"Name: Supplier\nQuestion: What is Supplier?\nPack:\n{focused}"
         teacher_user = (
-            "Name: Supplier\nQuestion: What is this entity, area, or feature?\n"
+            "Name: Supplier\nQuestion: What is Supplier?\n"
             f"Student note:\n{json.dumps({'claim': 'cited', 'citations': []}, sort_keys=True)}\n"
             f"Pack:\n{focused}"
         )
@@ -832,7 +828,7 @@ class EngineLearnTests(unittest.TestCase):
 
     def test_learn_continues_after_token_repeat_limit_on_one_question(self):
         repeat_error = {"error": "prediction aborted, token repeat limit reached"}
-        first_entity_question = ENTITY_QUESTIONS[0]
+        first_entity_question = "What is Supplier?"
 
         def should_soft_fail(payload: dict) -> bool:
             messages = payload.get("messages") or []
@@ -901,7 +897,7 @@ class EngineLearnTests(unittest.TestCase):
         return (
             "local student" in system
             and user.startswith("Name: Supplier\n")
-            and f"Question: {ENTITY_QUESTIONS[0]}" in user
+            and "Question: What is Supplier?" in user
         )
 
     def _assert_one_question_unknown_and_learn_continued(self, document: dict) -> None:
@@ -910,7 +906,7 @@ class EngineLearnTests(unittest.TestCase):
         failed_notes = [
             note
             for note in stored["notes"]
-            if note.get("name") == "Supplier" and note.get("question") == ENTITY_QUESTIONS[0]
+            if note.get("name") == "Supplier" and note.get("question") == "What is Supplier?"
         ]
         self.assertEqual(len(failed_notes), 1)
         self.assertEqual(failed_notes[0]["status"], "unknown")
@@ -1108,18 +1104,8 @@ class EngineLearnTests(unittest.TestCase):
     def _expected_learn_total(self, pack: dict) -> tuple[int, int, int]:
         parsed = parse_pack(pack)
         chunks = len(pack_brief_chunks(parsed))
-        asked = 0
-        for _entity in list(parsed.get("entities") or [])[:MAX_ENTITIES]:
-            for _question in ENTITY_QUESTIONS:
-                if asked >= MAX_QUESTIONS:
-                    return chunks, asked, chunks + asked
-                asked += 1
-        for _link in list(parsed.get("links") or [])[:MAX_LINKS]:
-            for _question in LINK_QUESTIONS:
-                if asked >= MAX_QUESTIONS:
-                    return chunks, asked, chunks + asked
-                asked += 1
-        return chunks, asked, chunks + asked
+        asked, _not_yet = build_learn_questions(parsed)
+        return chunks, len(asked), chunks + len(asked)
 
     def test_ollama_chat_timeout_is_300_seconds(self):
         self.assertEqual(CHAT_TIMEOUT, 300.0)
@@ -1392,6 +1378,216 @@ class EngineLearnTests(unittest.TestCase):
         self.assertTrue(kept)
         self.assertTrue(all(note.get("claim") for note in kept))
         self.assertTrue(all(note.get("citations") for note in kept))
+
+    def test_learn_builds_project_questions_from_the_pack(self):
+        planned, _not_yet = build_learn_questions(parse_pack(sample_pack()))
+        questions = [item["question"] for item in planned]
+        names = {item["name"] for item in planned}
+        self.assertIn("What is Synthetic Shop?", questions)
+        self.assertIn("What is Supplier?", questions)
+        self.assertIn("What does Supplier declare?", questions)
+        self.assertIn("How does Supplier link to Order?", questions)
+        self.assertIn("What cited gap is visible for Order?", questions)
+        self.assertIn("Supplier", names)
+        self.assertIn("Supplier -> Order", names)
+        self.assertNotIn("What is this entity, area, or feature?", questions)
+        self.assertNotIn("What future does the project already name for it?", questions)
+
+    def test_parse_pack_keeps_surface_and_cited_lines(self):
+        pack = sample_pack()
+        pack["surface"] = ["HTTP controllers: Authentication"]
+        pack["citedLines"] = [
+            {"path": "src/Supplier.cs", "line": 12, "text": "public sealed class Supplier"}
+        ]
+        parsed = parse_pack(pack)
+        self.assertEqual(parsed["surface"], ["HTTP controllers: Authentication"])
+        self.assertEqual(parsed["citedLines"][0]["text"], "public sealed class Supplier")
+        self.assertIn("HTTP controllers: Authentication", pack_brief(parsed))
+        planned, _not_yet = build_learn_questions(parsed)
+        self.assertIn("What can a person already do in Synthetic Shop?", [item["question"] for item in planned])
+
+    def test_second_learn_skips_kept_cited_notes(self):
+        first, document = self.learn(sample_pack())
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertGreaterEqual(document["notes"], 1)
+        before = len(self._chat_payloads())
+        later, later_document = self.learn(sample_pack())
+        self.assertEqual(later.returncode, 0, later.stdout + later.stderr)
+        self.assertTrue(later_document["ok"])
+        student_calls = 0
+        for payload in self._chat_payloads()[before:]:
+            system = ((payload.get("messages") or [{}])[0].get("content") or "")
+            if "local student" in system:
+                student_calls += 1
+        self.assertEqual(student_calls, 0)
+
+    def test_teacher_keep_must_be_json_boolean(self):
+        cite = {"path": "src/Supplier.cs", "line": 12}
+
+        def string_keep_router(payload: dict) -> str:
+            system = (payload.get("messages") or [{}])[0].get("content") or ""
+            if "local student" in system:
+                return json.dumps(
+                    {
+                        "claim": "Supplier declares a cited purchasing type in this shop.",
+                        "citations": [cite],
+                        "hypothesis": False,
+                        "unknown": False,
+                    }
+                )
+            if "local teacher" in system:
+                return json.dumps(
+                    {
+                        "keep": "true",
+                        "claim": "Supplier declares a cited purchasing type in this shop.",
+                        "citations": [cite],
+                        "hypothesis": False,
+                        "unknown": False,
+                        "reason": "string keep",
+                    }
+                )
+            return chat_router(payload)
+
+        result, document = self._learn_with_chat(string_keep_router)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(document["notes"], 0)
+        self.assertEqual(self._unknown_supplier_note()["reason"], REASON_TEACHER_KEEP)
+
+    def test_later_unknown_does_not_overwrite_accepted_cited_note(self):
+        first, document = self.learn(sample_pack())
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        stored = json.loads(self.store_text())
+        accepted = [
+            note
+            for note in stored["notes"]
+            if note.get("name") == "Supplier" and note.get("status") == "accepted"
+        ]
+        self.assertTrue(accepted)
+        kept_ids = {note["id"]: note["claim"] for note in accepted}
+        self._use_reject_all_models()
+        later, later_document = self.learn(sample_pack())
+        self.assertEqual(later.returncode, 0, later.stdout + later.stderr)
+        self.assertTrue(later_document["ok"])
+        stored = json.loads(self.store_text())
+        for note_id, claim in kept_ids.items():
+            match = [note for note in stored["notes"] if note.get("id") == note_id]
+            self.assertEqual(len(match), 1)
+            self.assertEqual(match[0]["status"], "accepted")
+            self.assertEqual(match[0]["claim"], claim)
+            self.assertTrue(match[0]["citations"])
+
+    def test_followup_may_use_redacted_cited_line_excerpt(self):
+        pack = sample_pack()
+        pack["citedLines"] = [
+            {
+                "path": "src/Supplier.cs",
+                "line": 12,
+                "text": f"public sealed class Supplier {{ api_key={PLANTED_SECRET}; }}",
+            }
+        ]
+        cite = {"path": "src/Supplier.cs", "line": 12}
+
+        def followup_router(payload: dict) -> str:
+            messages = payload.get("messages") or []
+            system = messages[0]["content"] if messages else ""
+            user = messages[1]["content"] if len(messages) > 1 else ""
+            if "local student" in system:
+                if "Follow-up: yes" in user and "public sealed class Supplier" in user:
+                    return json.dumps(
+                        {
+                            "claim": "Supplier is a sealed purchasing type declared on the cited line.",
+                            "citations": [cite],
+                            "hypothesis": False,
+                            "unknown": False,
+                        }
+                    )
+                return json.dumps(
+                    {"claim": "", "citations": [], "hypothesis": False, "unknown": True}
+                )
+            if "local teacher" in system:
+                if "Follow-up: yes" in user and "public sealed class Supplier" in user:
+                    return json.dumps(
+                        {
+                            "keep": True,
+                            "claim": "Supplier is a sealed purchasing type declared on the cited line.",
+                            "citations": [cite],
+                            "hypothesis": False,
+                            "unknown": False,
+                            "reason": "cited line",
+                        }
+                    )
+                return json.dumps(
+                    {
+                        "keep": False,
+                        "claim": "",
+                        "citations": [],
+                        "hypothesis": False,
+                        "unknown": True,
+                        "reason": "uncited",
+                    }
+                )
+            return chat_router(payload)
+
+        self.ollama.stop()
+        self.ollama = RecordingServer(ollama_handler([SANITIZER, OVERSEER], followup_router)).start()
+        write_config(self.config_path, self.ollama.url, self.api.url + "/v1/chat")
+        result, document = self.learn(pack)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertGreaterEqual(document["notes"], 1)
+        kept = [note for note in self._supplier_notes() if note.get("status") == "accepted"]
+        self.assertTrue(kept)
+        self.assertNotIn(PLANTED_SECRET, json.dumps(document))
+        self.assertNotIn(PLANTED_SECRET, self.store_text())
+        followups = []
+        first_passes = []
+        for payload in self._chat_payloads():
+            messages = payload.get("messages") or []
+            system = messages[0]["content"] if messages else ""
+            user = messages[1]["content"] if len(messages) > 1 else ""
+            if "local student" not in system or not user.startswith("Name: Supplier\n"):
+                continue
+            if "Follow-up: yes" in user:
+                followups.append(user)
+            else:
+                first_passes.append(user)
+        self.assertTrue(first_passes)
+        self.assertTrue(followups)
+        self.assertTrue(all("public sealed class Supplier" not in item for item in first_passes))
+        self.assertTrue(any("public sealed class Supplier" in item for item in followups))
+        self.assertTrue(all(PLANTED_SECRET not in item for item in followups))
+
+    def test_upsert_does_not_replace_accepted_cited_note_with_unknown(self):
+        from unittest.mock import patch
+
+        from engine.store import empty_store, upsert_note
+
+        store = empty_store("synthetic-shop", "Synthetic Shop")
+        accepted = {
+            "id": "note-keep",
+            "name": "Supplier",
+            "question": "What is Supplier?",
+            "claim": "Supplier is the cited purchasing type.",
+            "citations": [{"path": "src/Supplier.cs", "line": 12}],
+            "status": "accepted",
+            "evidenceRevision": "REV1",
+            "pinned": False,
+        }
+        unknown = {
+            "id": "note-keep",
+            "name": "Supplier",
+            "question": "What is Supplier?",
+            "claim": "",
+            "citations": [],
+            "status": "unknown",
+            "evidenceRevision": "REV1",
+            "pinned": False,
+        }
+        with patch.dict(os.environ, self.env, clear=False):
+            upsert_note(store, accepted)
+            kept = upsert_note(store, unknown)
+        self.assertEqual(kept["status"], "accepted")
+        self.assertEqual(kept["claim"], "Supplier is the cited purchasing type.")
+        self.assertTrue(kept["citations"])
 
 
 def large_pack() -> dict:

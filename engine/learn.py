@@ -12,6 +12,7 @@ from engine.config import ConfigError, EngineConfig, load_config
 from engine.ollama import OllamaError, chat, list_models, require_model
 from engine.pack import (
     PackError,
+    cited_line_excerpts,
     citations_in_pack,
     fit_learn_user,
     names_in_pack,
@@ -47,25 +48,9 @@ MAX_ENTITIES = 8
 MAX_LINKS = 8
 MAX_QUESTIONS = 36
 
-ENTITY_QUESTIONS = [
-    "What is this entity, area, or feature?",
-    "What does it declare or expose?",
-    "What does it use, and what uses it?",
-    "How does it link to the next named thing?",
-    "What do the docs, tickets, or domain labels already say?",
-    "What stayed unknown, partial, unresolved, or not run?",
-    "What can a person already do with it in this project?",
-    "What future does the project already name for it?",
-    "What cited gap would improve it?",
-]
-
-LINK_QUESTIONS = [
-    "How does this link connect the two named things?",
-    "What stayed unknown about this link?",
-]
-
 STUDENT_SYSTEM = """You are Engine's local student.
 Read the cited evidence pack. Answer one narrow question about one named thing.
+On a follow-up, a short cited-line excerpt may be included. Use only that excerpt and the pack.
 Return one JSON object with keys: claim, citations, hypothesis, unknown.
 claim is a short cited statement, or an empty string.
 citations is a list of objects with path and line from the pack.
@@ -75,8 +60,9 @@ Do not invent citations. Do not copy secrets. Static references are not runtime 
 
 TEACHER_SYSTEM = """You are Engine's local teacher.
 Check the student's note against the cited pack.
+On a follow-up, a short cited-line excerpt may be included. The claim must stay inside the pack citations or that excerpt.
 Return one JSON object with keys: keep, claim, citations, hypothesis, unknown, reason.
-keep is true only when every citation is in the pack and the claim stays inside those citations.
+keep is a JSON boolean, true only when every citation is in the pack and the claim stays inside those citations.
 Reject an uncited claim. Keep a missing fact as unknown.
 Never treat a static reference as runtime proof.
 Never treat this note as a Survey gate, a Ship pass, or a Forge sandbox match."""
@@ -266,19 +252,103 @@ def _is_retryable_learn_chat_error(exc: BaseException) -> bool:
     return _error_code(exc) == "ollama_error"
 
 
+def _mentions_name(text: str, name: str) -> bool:
+    if not text or not name:
+        return False
+    return name.lower() in text.lower()
+
+
+def _item_mentions(item: dict, name: str) -> bool:
+    return _mentions_name(json.dumps(item, ensure_ascii=True), name)
+
+
+def _visible_gap(pack: dict, name: str) -> bool:
+    for item in list(pack.get("unknowns") or []) + list(pack.get("scanLimits") or []):
+        if _mentions_name(str(item), name):
+            return True
+    return False
+
+
+def _pack_citations_for_name(pack: dict, name: str) -> list[dict]:
+    found: list[dict] = []
+    for entity in pack.get("entities") or []:
+        if str(entity.get("name") or "") == name:
+            found.extend(item for item in (entity.get("citations") or []) if isinstance(item, dict))
+    for link in pack.get("links") or []:
+        label = f"{link.get('from')} -> {link.get('to')}"
+        if label == name or str(link.get("from") or "") == name or str(link.get("to") or "") == name:
+            found.extend(item for item in (link.get("citations") or []) if isinstance(item, dict))
+    return found[:4]
+
+
+def build_learn_questions(pack: dict) -> tuple[list[dict], list[str]]:
+    """Build Learn questions from this pack's names, facts, links, and visible gaps."""
+    planned: list[dict] = []
+    not_yet: list[str] = []
+
+    def add(name: str, question: str, kind: str, citations: list | None = None) -> None:
+        item = {
+            "name": name,
+            "question": question,
+            "kind": kind,
+            "citations": [cite for cite in (citations or []) if isinstance(cite, dict)],
+        }
+        if len(planned) >= MAX_QUESTIONS:
+            not_yet.append(f"{name}: {question}")
+            return
+        planned.append(item)
+
+    project = str(pack.get("project") or "Local project")
+    add(project, f"What is {project}?", "does", _pack_citations_for_name(pack, project))
+    surface = [str(item) for item in (pack.get("surface") or []) if item]
+    if surface:
+        add(project, f"What can a person already do in {project}?", "does", _pack_citations_for_name(pack, project))
+
+    entities = list(pack.get("entities") or [])
+    for entity in entities[MAX_ENTITIES:]:
+        not_yet.append(str(entity.get("name") or "entity"))
+    for entity in entities[:MAX_ENTITIES]:
+        name = str(entity.get("name") or "")
+        if not name:
+            continue
+        citations = list(entity.get("citations") or [])
+        add(name, f"What is {name}?", "does", citations)
+        facts = [str(fact) for fact in (entity.get("facts") or []) if fact]
+        if any("declar" in fact.lower() or "holds" in fact.lower() for fact in facts) or facts:
+            add(name, f"What does {name} declare?", "does", citations)
+        for link in pack.get("links") or []:
+            source = str(link.get("from") or "")
+            target = str(link.get("to") or "")
+            if name not in {source, target}:
+                continue
+            other = target if source == name else source
+            add(name, f"How does {name} link to {other}?", "link", list(link.get("citations") or citations))
+        mentioned = False
+        for key in ("docs", "tickets", "domain"):
+            if any(_item_mentions(item, name) for item in (pack.get(key) or []) if isinstance(item, dict)):
+                mentioned = True
+                break
+        if mentioned:
+            add(name, f"What do the docs, tickets, or domain labels already say about {name}?", "does", citations)
+        if _visible_gap(pack, name):
+            add(name, f"What cited gap is visible for {name}?", "improve", citations)
+
+    links = list(pack.get("links") or [])
+    for link in links[MAX_LINKS:]:
+        not_yet.append(f"{link.get('from')} -> {link.get('to')}")
+    for link in links[:MAX_LINKS]:
+        name = f"{link.get('from')} -> {link.get('to')}"
+        citations = list(link.get("citations") or [])
+        add(name, f"How does {link.get('from')} link to {link.get('to')}?", "link", citations)
+        if _visible_gap(pack, str(link.get("from") or "")) or _visible_gap(pack, str(link.get("to") or "")):
+            add(name, f"What cited gap is visible for {name}?", "improve", citations)
+
+    return planned, not_yet
+
+
 def _learn_question_count(pack: dict) -> int:
-    asked = 0
-    for _entity in list(pack.get("entities") or [])[:MAX_ENTITIES]:
-        for _question in ENTITY_QUESTIONS:
-            if asked >= MAX_QUESTIONS:
-                return asked
-            asked += 1
-    for _link in list(pack.get("links") or [])[:MAX_LINKS]:
-        for _question in LINK_QUESTIONS:
-            if asked >= MAX_QUESTIONS:
-                return asked
-            asked += 1
-    return asked
+    planned, _not_yet = build_learn_questions(pack)
+    return len(planned)
 
 
 def _learn_chat(config: EngineConfig, model: str, system: str, user: str) -> str:
@@ -362,26 +432,68 @@ def _reject_reason(
     return REASON_TEACHER_KEEP
 
 
+def _thin_keep(name: str, claim: str) -> bool:
+    text = (claim or "").strip()
+    if not text:
+        return True
+    lowered = text.lower()
+    named = (name or "").lower()
+    if len(text) < 48:
+        return True
+    if "is cited" in lowered or "in the pack" in lowered:
+        return True
+    if named and lowered in {named, f"{named} is a class", f"{named} is an entity"}:
+        return True
+    return False
+
+
 def _learn_checked_for_question(
     config: EngineConfig,
     pack: dict,
     name: str,
     question: str,
     secret_values: list[str],
+    *,
+    followup: bool = False,
 ) -> dict:
     """Student then teacher. A timeout or other chat error becomes an unknown note."""
     try:
-        proposed = _student_note(config, pack, name, question, secret_values)
+        proposed = _student_note(config, pack, name, question, secret_values, followup=followup)
     except AskError as exc:
         if _is_retryable_learn_chat_error(exc):
             return _unknown_checked(secret_values)
         raise
     try:
-        return _teacher_check(config, pack, name, question, proposed, secret_values)
+        return _teacher_check(
+            config, pack, name, question, proposed, secret_values, followup=followup
+        )
     except AskError as exc:
         if _is_retryable_learn_chat_error(exc):
             return _unknown_checked(secret_values)
         raise
+
+
+def _learn_checked_with_followup(
+    config: EngineConfig,
+    pack: dict,
+    name: str,
+    question: str,
+    secret_values: list[str],
+) -> dict:
+    first = _learn_checked_for_question(config, pack, name, question, secret_values)
+    if first.get("reason") == REASON_CHAT_FAILED:
+        return first
+    needs_followup = (not first.get("keep")) or _thin_keep(name, str(first.get("claim") or ""))
+    if not needs_followup:
+        return first
+    second = _learn_checked_for_question(
+        config, pack, name, question, secret_values, followup=True
+    )
+    if second.get("keep"):
+        return second
+    if first.get("keep"):
+        return first
+    return second
 
 
 def _sanitize_pack(
@@ -425,18 +537,42 @@ def _question_kind(question: str, named: str) -> str:
     return "does"
 
 
+def _question_user(
+    pack: dict,
+    name: str,
+    question: str,
+    secret_values: list[str],
+    *,
+    followup: bool = False,
+    student_note: dict | None = None,
+) -> str:
+    lines = [f"Name: {name}", f"Question: {question}"]
+    if student_note is not None:
+        lines.append(f"Student note:\n{json.dumps(student_note, sort_keys=True)}")
+    if followup:
+        lines.append("Follow-up: yes")
+        excerpts = [
+            redact(item, secret_values)
+            for item in cited_line_excerpts(pack, name, _pack_citations_for_name(pack, name))
+        ]
+        excerpts = [item for item in excerpts if item.strip()]
+        if excerpts:
+            lines.append("Cited lines:")
+            lines.extend(excerpts)
+    lines.append(f"Pack:\n{pack_brief(pack, focus=name)}")
+    return "\n".join(lines)
+
+
 def _student_note(
     config: EngineConfig,
     pack: dict,
     name: str,
     question: str,
     secret_values: list[str],
+    *,
+    followup: bool = False,
 ) -> dict:
-    user = (
-        f"Name: {name}\n"
-        f"Question: {question}\n"
-        f"Pack:\n{pack_brief(pack, focus=name)}"
-    )
+    user = _question_user(pack, name, question, secret_values, followup=followup)
     text = _learn_chat(config, config.sanitizer_model, STUDENT_SYSTEM, user)
     json_unusable = False
     try:
@@ -454,6 +590,11 @@ def _student_note(
     }
 
 
+def _teacher_keep_flag(checked: dict) -> bool:
+    """Teacher keep counts only when the model returned a JSON boolean true."""
+    return checked.get("keep") is True
+
+
 def _teacher_check(
     config: EngineConfig,
     pack: dict,
@@ -461,12 +602,16 @@ def _teacher_check(
     question: str,
     proposed: dict,
     secret_values: list[str],
+    *,
+    followup: bool = False,
 ) -> dict:
-    user = (
-        f"Name: {name}\n"
-        f"Question: {question}\n"
-        f"Student note:\n{json.dumps(proposed, sort_keys=True)}\n"
-        f"Pack:\n{pack_brief(pack, focus=name)}"
+    user = _question_user(
+        pack,
+        name,
+        question,
+        secret_values,
+        followup=followup,
+        student_note=proposed,
     )
     text = _learn_chat(config, config.overseer_model, TEACHER_SYSTEM, user)
     teacher_json_unusable = False
@@ -481,7 +626,7 @@ def _teacher_check(
         citations = proposed.get("citations")
     cleaned_citations = _model_citations(citations)
     cited = citations_in_pack(cleaned_citations, pack)
-    teacher_keep = bool(checked.get("keep"))
+    teacher_keep = _teacher_keep_flag(checked)
     # Teacher keep plus pack citations is enough. A student unknown flag does not veto that.
     keep = (
         teacher_keep
@@ -542,6 +687,25 @@ def _saved_correction(store: dict, project_key: str, name: str, question: str, r
     return None
 
 
+def _skip_learned_question(store: dict, project_key: str, name: str, question: str, revision: str) -> dict | None:
+    saved = _saved_correction(store, project_key, name, question, revision)
+    if saved:
+        return saved
+    wanted_id = note_id(project_key, name, question, revision)
+    for note in list_notes(store):
+        if note.get("stale"):
+            continue
+        if note.get("id") != wanted_id and not (
+            note.get("name") == name
+            and note.get("question") == question
+            and note.get("evidenceRevision") == revision
+        ):
+            continue
+        if note.get("status") == "accepted" and note.get("citations"):
+            return note
+    return None
+
+
 def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
     loaded = _load(config)
     _require_local(loaded)
@@ -557,97 +721,48 @@ def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
 
     asked = 0
     covered: list[str] = []
-    not_yet: list[str] = []
+    planned, not_yet = build_learn_questions(cleaned)
     unknowns = list(cleaned.get("unknowns") or [])
     if cleaned.get("partial"):
         unknowns.append("The current scan is partial.")
 
-    entities = list(cleaned.get("entities") or [])
-    for entity in entities[MAX_ENTITIES:]:
-        not_yet.append(str(entity.get("name") or "entity"))
-    for entity in entities[:MAX_ENTITIES]:
-        name = str(entity.get("name") or "")
-        citations = entity.get("citations") or []
-        for question in ENTITY_QUESTIONS:
-            if asked >= MAX_QUESTIONS:
-                not_yet.append(f"{name}: {question}")
-                continue
-            asked += 1
-            progress.begin(f"Question {asked} of {question_total}: {name}")
-            if _saved_correction(store, cleaned["projectKey"], name, question, cleaned["revision"]):
-                progress.finish_unit()
-                covered.append(name)
-                continue
-            checked = _learn_checked_for_question(loaded, cleaned, name, question, secret_values)
+    for item in planned:
+        name = str(item.get("name") or "")
+        question = str(item.get("question") or "")
+        citations = item.get("citations") or []
+        asked += 1
+        progress.begin(f"Question {asked} of {question_total}: {name}")
+        if _skip_learned_question(store, cleaned["projectKey"], name, question, cleaned["revision"]):
             progress.finish_unit()
-            note = {
-                "id": note_id(cleaned["projectKey"], name, question, cleaned["revision"]),
-                "name": name,
-                "kind": _kind_for_question(question),
-                "question": question,
-                "claim": checked["claim"],
-                "citations": checked["citations"] or (citations if checked["keep"] else []),
-                "hypothesis": checked["hypothesis"],
-                "unknown": checked["unknown"],
-                "status": "accepted" if checked["keep"] else "unknown",
-                "reason": checked.get("reason") or "",
-                "evidenceRevision": cleaned["revision"],
-                "pinned": False,
-                "stale": False,
-            }
-            if checked["keep"] and citations_in_pack(note["citations"], cleaned):
-                upsert_note(store, note)
-                covered.append(name)
-            else:
-                unknowns.append(f"{name}: {question}")
-                note["claim"] = ""
-                note["citations"] = []
-                note["status"] = "unknown"
-                note["reason"] = checked.get("reason") or note.get("reason") or REASON_TEACHER_KEEP
-                upsert_note(store, note)
-
-    links = list(cleaned.get("links") or [])
-    for link in links[MAX_LINKS:]:
-        not_yet.append(f"{link.get('from')} -> {link.get('to')}")
-    for link in links[:MAX_LINKS]:
-        name = f"{link.get('from')} -> {link.get('to')}"
-        for question in LINK_QUESTIONS:
-            if asked >= MAX_QUESTIONS:
-                not_yet.append(f"{name}: {question}")
-                continue
-            asked += 1
-            progress.begin(f"Question {asked} of {question_total}: {name}")
-            if _saved_correction(store, cleaned["projectKey"], name, question, cleaned["revision"]):
-                progress.finish_unit()
-                covered.append(name)
-                continue
-            checked = _learn_checked_for_question(loaded, cleaned, name, question, secret_values)
-            progress.finish_unit()
-            note = {
-                "id": note_id(cleaned["projectKey"], name, question, cleaned["revision"]),
-                "name": name,
-                "kind": "link",
-                "question": question,
-                "claim": checked["claim"],
-                "citations": checked["citations"] or (link.get("citations") if checked["keep"] else []),
-                "hypothesis": checked["hypothesis"],
-                "unknown": checked["unknown"],
-                "status": "accepted" if checked["keep"] else "unknown",
-                "reason": checked.get("reason") or "",
-                "evidenceRevision": cleaned["revision"],
-                "pinned": False,
-                "stale": False,
-            }
-            if checked["keep"] and citations_in_pack(note["citations"] or [], cleaned):
-                upsert_note(store, note)
-                covered.append(name)
-            else:
-                unknowns.append(f"{name}: {question}")
-                note["claim"] = ""
-                note["citations"] = []
-                note["status"] = "unknown"
-                note["reason"] = checked.get("reason") or note.get("reason") or REASON_TEACHER_KEEP
-                upsert_note(store, note)
+            covered.append(name)
+            continue
+        checked = _learn_checked_with_followup(loaded, cleaned, name, question, secret_values)
+        progress.finish_unit()
+        note = {
+            "id": note_id(cleaned["projectKey"], name, question, cleaned["revision"]),
+            "name": name,
+            "kind": str(item.get("kind") or _kind_for_question(question)),
+            "question": question,
+            "claim": checked["claim"],
+            "citations": checked["citations"] or (citations if checked["keep"] else []),
+            "hypothesis": checked["hypothesis"],
+            "unknown": checked["unknown"],
+            "status": "accepted" if checked["keep"] else "unknown",
+            "reason": checked.get("reason") or "",
+            "evidenceRevision": cleaned["revision"],
+            "pinned": False,
+            "stale": False,
+        }
+        if checked["keep"] and citations_in_pack(note["citations"], cleaned):
+            upsert_note(store, note)
+            covered.append(name)
+        else:
+            unknowns.append(f"{name}: {question}")
+            note["claim"] = ""
+            note["citations"] = []
+            note["status"] = "unknown"
+            note["reason"] = checked.get("reason") or note.get("reason") or REASON_TEACHER_KEEP
+            upsert_note(store, note)
 
     store["unknowns"] = list(dict.fromkeys(unknowns))[:80]
     store["notYetAsked"] = list(dict.fromkeys(not_yet))[:80]

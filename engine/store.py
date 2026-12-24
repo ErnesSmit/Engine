@@ -142,6 +142,14 @@ def upsert_note(store: dict, note: dict) -> dict:
     if existing.get("correction") or existing.get("pinned"):
         existing["updatedAt"] = now
         return existing
+    if (
+        existing.get("status") == "accepted"
+        and existing.get("citations")
+        and note.get("status") != "accepted"
+        and existing.get("evidenceRevision") == note.get("evidenceRevision")
+    ):
+        existing["updatedAt"] = now
+        return existing
     existing.update(note)
     existing["updatedAt"] = now
     store["notes"] = notes
