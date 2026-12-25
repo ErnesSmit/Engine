@@ -268,27 +268,98 @@ def _citation_keys(citations: list[dict] | None) -> set[tuple[str, int]]:
 
 
 def _name_citation_keys(pack: dict, name: str) -> set[tuple[str, int]]:
+    """Exact entity, feature, ticket, or link-end names only. No substring match."""
     wanted: set[tuple[str, int]] = set()
-    if not name:
+    wanted_name = (name or "").strip().lower()
+    if not wanted_name:
         return wanted
-    for key in ("entities", "links", "features", "docs", "domain", "tickets"):
-        for item in pack.get(key) or []:
-            if not isinstance(item, dict):
-                continue
-            blob = json.dumps(item, ensure_ascii=True).lower()
-            if name.lower() not in blob and str(item.get("name") or "").lower() != name.lower():
-                continue
+    for entity in pack.get("entities") or []:
+        if isinstance(entity, dict) and str(entity.get("name") or "").strip().lower() == wanted_name:
+            wanted.update(_citation_keys(entity.get("citations") or []))
+    for feature in pack.get("features") or []:
+        if isinstance(feature, dict) and str(feature.get("name") or "").strip().lower() == wanted_name:
+            wanted.update(_citation_keys(feature.get("citations") or []))
+    for link in pack.get("links") or []:
+        if not isinstance(link, dict):
+            continue
+        source = str(link.get("from") or "").strip().lower()
+        target = str(link.get("to") or "").strip().lower()
+        label = f"{link.get('from')} -> {link.get('to')}".strip().lower()
+        if wanted_name in {source, target, label}:
+            wanted.update(_citation_keys(link.get("citations") or []))
+    for doc in pack.get("docs") or []:
+        if isinstance(doc, dict) and str(doc.get("heading") or "").strip().lower() == wanted_name:
+            wanted.update(_citation_keys(doc.get("citations") or []))
+    for item in pack.get("domain") or []:
+        if not isinstance(item, dict):
+            continue
+        labels = {
+            str(item.get("domain") or "").strip().lower(),
+            str(item.get("event") or "").strip().lower(),
+        }
+        if wanted_name in labels:
             wanted.update(_citation_keys(item.get("citations") or []))
+    for ticket in pack.get("tickets") or []:
+        if not isinstance(ticket, dict):
+            continue
+        labels = {
+            str(ticket.get("id") or "").strip().lower(),
+            str(ticket.get("title") or "").strip().lower(),
+        }
+        if wanted_name in labels:
+            wanted.update(_citation_keys(ticket.get("citations") or []))
     return wanted
+
+
+def _packed_lines_for_path(pack: dict, path: str) -> list[dict]:
+    found: list[dict] = []
+    for item in pack.get("citedLines") or []:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("path") or "") != path:
+            continue
+        line = item.get("line")
+        text = str(item.get("text") or "").strip()
+        if isinstance(line, int) and line >= 1 and text:
+            found.append({"path": path, "line": line, "text": text})
+    found.sort(key=lambda item: int(item["line"]))
+    return found
+
+
+def _declaration_block_records(pack: dict, anchors: set[tuple[str, int]]) -> list[dict]:
+    """Packed declaration lines for these citations. Empty anchors show nothing."""
+    if not anchors:
+        return []
+    found: list[dict] = []
+    seen: set[tuple[str, int]] = set()
+    for anchor_path, anchor_line in sorted(anchors):
+        taken = 0
+        for item in _packed_lines_for_path(pack, anchor_path):
+            if int(item["line"]) < anchor_line:
+                continue
+            key = (item["path"], int(item["line"]))
+            if key in seen:
+                taken += 1
+                if taken >= DECLARATION_BLOCK_LINES:
+                    break
+                continue
+            seen.add(key)
+            found.append(item)
+            taken += 1
+            if taken >= DECLARATION_BLOCK_LINES or len(found) >= DECLARATION_BLOCK_LINES:
+                break
+        if len(found) >= DECLARATION_BLOCK_LINES:
+            break
+    return found
 
 
 def _in_declaration_block(path: str, line: int, anchors: set[tuple[str, int]]) -> bool:
     if not anchors:
-        return True
+        return False
     if (path, line) in anchors:
         return True
     for anchor_path, anchor_line in anchors:
-        if path == anchor_path and anchor_line <= line < anchor_line + DECLARATION_BLOCK_LINES:
+        if path == anchor_path and line >= anchor_line:
             return True
     return False
 
@@ -296,23 +367,10 @@ def _in_declaration_block(path: str, line: int, anchors: set[tuple[str, int]]) -
 def cited_line_excerpts(pack: dict, name: str = "", citations: list[dict] | None = None) -> list[str]:
     """Short redacted declaration-block excerpts already attached to the pack. Not a source body."""
     wanted = _citation_keys(citations)
-    if name:
+    if name and not wanted:
         wanted.update(_name_citation_keys(pack, name))
-    excerpts: list[str] = []
-    for item in pack.get("citedLines") or []:
-        if not isinstance(item, dict):
-            continue
-        path = str(item.get("path") or "")
-        line = item.get("line")
-        text = str(item.get("text") or "").strip()
-        if not path or not isinstance(line, int) or not text:
-            continue
-        if wanted and not _in_declaration_block(path, line, wanted):
-            continue
-        excerpts.append(f"{path}:{line} {text}")
-        if len(excerpts) >= DECLARATION_BLOCK_LINES:
-            break
-    return excerpts
+    records = _declaration_block_records(pack, wanted)
+    return [f"{item['path']}:{item['line']} {item['text']}" for item in records]
 
 
 def citation_index(pack: dict) -> set[tuple[str, int]]:
@@ -328,6 +386,9 @@ def citation_index(pack: dict) -> set[tuple[str, int]]:
 
     for key in ("entities", "links", "features", "docs", "domain", "tickets"):
         take(pack.get(key) or [])
+    for item in pack.get("citedLines") or []:
+        if isinstance(item, dict) and item.get("path") and isinstance(item.get("line"), int):
+            found.add((str(item["path"]), int(item["line"])))
     return found
 
 
@@ -382,27 +443,7 @@ _SUPPORT_STOP = frozenset(
 
 def cited_line_records(pack: dict, citations: list[dict] | None = None) -> list[dict]:
     """Redacted declaration-block records already on the pack. Not a source body."""
-    wanted = _citation_keys(citations)
-    found: list[dict] = []
-    seen: set[tuple[str, int]] = set()
-    for item in pack.get("citedLines") or []:
-        if not isinstance(item, dict):
-            continue
-        path = str(item.get("path") or "")
-        line = item.get("line")
-        text = str(item.get("text") or "").strip()
-        if not path or not isinstance(line, int) or not text:
-            continue
-        key = (path, line)
-        if wanted and not _in_declaration_block(path, line, wanted):
-            continue
-        if key in seen:
-            continue
-        seen.add(key)
-        found.append({"path": path, "line": line, "text": text})
-        if len(found) >= DECLARATION_BLOCK_LINES:
-            break
-    return found
+    return _declaration_block_records(pack, _citation_keys(citations))
 
 
 def shown_line_texts(records: list[dict] | None) -> list[str]:
