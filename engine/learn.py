@@ -13,13 +13,17 @@ from engine.ollama import OllamaError, chat, list_models, require_model
 from engine.pack import (
     PackError,
     cited_line_excerpts,
+    cited_line_records,
     citations_in_pack,
+    citations_supported_by_shown_lines,
+    claim_stays_inside_shown_lines,
     fit_learn_user,
     names_in_pack,
     pack_brief,
     pack_brief_chunks,
     parse_pack,
     redact_pack,
+    shown_line_texts,
 )
 from engine.secrets import contains_secret, find_secret_values, redact
 from engine.store import (
@@ -49,26 +53,27 @@ MAX_LINKS = 8
 MAX_QUESTIONS = 36
 
 STUDENT_SYSTEM = """You are Engine's local student.
-Read the cited evidence pack. Answer one narrow question about one named thing.
-On a follow-up, a short cited-line excerpt may be included. Use only that excerpt and the pack.
+Read the cited evidence pack and the shown redacted cited lines.
+Answer one narrow question about one named thing.
+The claim must stay inside the shown cited line. Use only that line and the pack.
 Return one JSON object with keys: claim, citations, hypothesis, unknown.
 claim is a short cited statement, or an empty string.
 citations is a list of objects with path and line from the pack.
 hypothesis is true when the claim is a guess.
-unknown is true when the pack does not support a claim.
+unknown is true when the shown line does not support a claim.
 Do not invent citations. Do not copy secrets. Static references are not runtime proof."""
 
 TEACHER_SYSTEM = """You are Engine's local teacher.
-Check the student's note against the cited pack.
-On a follow-up, a short cited-line excerpt may be included. The claim must stay inside the pack citations or that excerpt.
+Check the student's note against the cited pack and the shown redacted cited lines.
+The claim must stay inside the shown cited line. A path and line in the pack is only a first filter.
 Return one JSON object with keys: keep, claim, citations, hypothesis, unknown, reason.
-keep is a JSON boolean, true only when every citation is in the pack and the claim stays inside those citations.
+keep is a JSON boolean. You may reject. Your keep does not certify the claim.
 Reject an uncited claim. Keep a missing fact as unknown.
 Never treat a static reference as runtime proof.
 Never treat this note as a Survey gate, a Ship pass, or a Forge sandbox match."""
 
 QUESTION_SYSTEM = """You are Engine's local overseer answering one project question.
-Use only the cited notes and the evidence pack.
+Use only the cited notes, the shown cited lines, and the evidence pack.
 Return one JSON object with keys: answer, citations, unknowns, reused.
 answer is unverified advice. citations is a list of path and line objects from the pack.
 unknowns is a list of facts the evidence did not support.
@@ -229,6 +234,7 @@ LEARN_FATAL_CODES = frozenset({"ollama_unreachable", "missing_local_model", "con
 REASON_CHAT_FAILED = "chat failed after retry"
 REASON_STUDENT_JSON = "student JSON unusable"
 REASON_CITATIONS = "citations not in pack"
+REASON_SUPPORT = "cited line does not support the claim"
 REASON_STUDENT_UNKNOWN = "student unknown"
 REASON_TEACHER_KEEP = "teacher keep false"
 REASON_TEACHER_JSON = "teacher JSON unusable"
@@ -405,6 +411,7 @@ def _unknown_checked(secret_values: list[str], reason: str = REASON_CHAT_FAILED)
         "keep": False,
         "claim": "",
         "citations": [],
+        "citedLines": [],
         "hypothesis": False,
         "unknown": True,
         "reason": redact(reason, secret_values),
@@ -416,6 +423,7 @@ def _reject_reason(
     student_json_unusable: bool,
     teacher_json_unusable: bool,
     cited: bool,
+    supported: bool,
     teacher_keep: bool,
     student_unknown: bool,
 ) -> str:
@@ -429,6 +437,8 @@ def _reject_reason(
         return REASON_STUDENT_UNKNOWN
     if not teacher_keep:
         return REASON_TEACHER_KEEP
+    if not supported:
+        return REASON_SUPPORT
     return REASON_TEACHER_KEEP
 
 
@@ -537,6 +547,56 @@ def _question_kind(question: str, named: str) -> str:
     return "does"
 
 
+def _shown_excerpts(
+    pack: dict,
+    name: str,
+    secret_values: list[str],
+    citations: list[dict] | None = None,
+) -> list[str]:
+    wanted = list(citations or []) or _pack_citations_for_name(pack, name)
+    excerpts = [redact(item, secret_values) for item in cited_line_excerpts(pack, name, wanted)]
+    excerpts = [item for item in excerpts if item.strip()]
+    if excerpts:
+        return excerpts
+    fallback = [redact(item, secret_values) for item in cited_line_excerpts(pack)]
+    return [item for item in fallback if item.strip()]
+
+
+def _redacted_cited_lines(records: list[dict], secret_values: list[str]) -> list[dict]:
+    cleaned: list[dict] = []
+    for item in records:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "").strip()
+        line = item.get("line")
+        text = redact(str(item.get("text") or "").strip(), secret_values)
+        if path and isinstance(line, int) and text:
+            cleaned.append({"path": path, "line": line, "text": text})
+    return cleaned
+
+
+def _note_cited_lines(note: dict, pack: dict | None, secret_values: list[str]) -> list[dict]:
+    stored = note.get("citedLines") if isinstance(note.get("citedLines"), list) else []
+    records = _redacted_cited_lines(stored, secret_values)
+    if records:
+        return records
+    if pack:
+        return _redacted_cited_lines(cited_line_records(pack, list(note.get("citations") or [])), secret_values)
+    return []
+
+
+def _note_supported(note: dict, pack: dict | None, secret_values: list[str] | None = None) -> bool:
+    if _correction_text(note):
+        return True
+    claim = str(note.get("claim") or "")
+    citations = [item for item in (note.get("citations") or []) if isinstance(item, dict)]
+    secrets = secret_values or []
+    records = _note_cited_lines(note, pack, secrets)
+    if pack and citations and citations_supported_by_shown_lines(claim, citations, pack):
+        return True
+    return claim_stays_inside_shown_lines(claim, shown_line_texts(records))
+
+
 def _question_user(
     pack: dict,
     name: str,
@@ -551,14 +611,13 @@ def _question_user(
         lines.append(f"Student note:\n{json.dumps(student_note, sort_keys=True)}")
     if followup:
         lines.append("Follow-up: yes")
-        excerpts = [
-            redact(item, secret_values)
-            for item in cited_line_excerpts(pack, name, _pack_citations_for_name(pack, name))
-        ]
-        excerpts = [item for item in excerpts if item.strip()]
-        if excerpts:
-            lines.append("Cited lines:")
-            lines.extend(excerpts)
+    citations = None
+    if student_note is not None:
+        citations = [item for item in (student_note.get("citations") or []) if isinstance(item, dict)]
+    excerpts = _shown_excerpts(pack, name, secret_values, citations)
+    if excerpts:
+        lines.append("Cited lines:")
+        lines.extend(excerpts)
     lines.append(f"Pack:\n{pack_brief(pack, focus=name)}")
     return "\n".join(lines)
 
@@ -627,29 +686,37 @@ def _teacher_check(
     cleaned_citations = _model_citations(citations)
     cited = citations_in_pack(cleaned_citations, pack)
     teacher_keep = _teacher_keep_flag(checked)
-    # Teacher keep plus pack citations is enough. A student unknown flag does not veto that.
+    claim = checked.get("claim") if isinstance(checked.get("claim"), str) else proposed.get("claim") or ""
+    claim = redact(str(claim), secret_values)
+    # Membership is a first filter. Teacher keep may reject. It does not certify.
+    # The shown redacted line must support the claim. The student and teacher are not the support judge.
+    supported = citations_supported_by_shown_lines(claim, cleaned_citations, pack)
     keep = (
         teacher_keep
         and cited
+        and supported
         and not teacher_json_unusable
         and not bool(proposed.get("jsonUnusable"))
     )
-    claim = checked.get("claim") if isinstance(checked.get("claim"), str) else proposed.get("claim") or ""
     reason = str(checked.get("reason") or "")
+    cited_lines = _redacted_cited_lines(cited_line_records(pack, cleaned_citations), secret_values) if keep else []
     if not keep:
         reason = _reject_reason(
             student_json_unusable=bool(proposed.get("jsonUnusable")),
             teacher_json_unusable=teacher_json_unusable,
             cited=cited,
+            supported=supported,
             teacher_keep=teacher_keep,
             student_unknown=bool(proposed.get("unknown")),
         )
         claim = ""
         cleaned_citations = []
+        cited_lines = []
     return {
         "keep": keep,
-        "claim": redact(str(claim), secret_values),
+        "claim": claim if keep else "",
         "citations": cleaned_citations if keep else [],
+        "citedLines": cited_lines,
         "hypothesis": bool(checked.get("hypothesis") or proposed.get("hypothesis")),
         "unknown": not keep,
         "reason": redact(reason, secret_values),
@@ -701,7 +768,7 @@ def _skip_learned_question(store: dict, project_key: str, name: str, question: s
             and note.get("evidenceRevision") == revision
         ):
             continue
-        if note.get("status") == "accepted" and note.get("citations"):
+        if note.get("status") == "accepted" and note.get("citations") and _note_supported(note, None):
             return note
     return None
 
@@ -745,6 +812,7 @@ def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
             "question": question,
             "claim": checked["claim"],
             "citations": checked["citations"] or (citations if checked["keep"] else []),
+            "citedLines": list(checked.get("citedLines") or []),
             "hypothesis": checked["hypothesis"],
             "unknown": checked["unknown"],
             "status": "accepted" if checked["keep"] else "unknown",
@@ -753,15 +821,23 @@ def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
             "pinned": False,
             "stale": False,
         }
-        if checked["keep"] and citations_in_pack(note["citations"], cleaned):
+        if (
+            checked["keep"]
+            and citations_in_pack(note["citations"], cleaned)
+            and citations_supported_by_shown_lines(note["claim"], note["citations"], cleaned)
+        ):
+            note["citedLines"] = _redacted_cited_lines(
+                cited_line_records(cleaned, note["citations"]), secret_values
+            )
             upsert_note(store, note)
             covered.append(name)
         else:
             unknowns.append(f"{name}: {question}")
             note["claim"] = ""
             note["citations"] = []
+            note["citedLines"] = []
             note["status"] = "unknown"
-            note["reason"] = checked.get("reason") or note.get("reason") or REASON_TEACHER_KEEP
+            note["reason"] = checked.get("reason") or note.get("reason") or REASON_SUPPORT
             upsert_note(store, note)
 
     store["unknowns"] = list(dict.fromkeys(unknowns))[:80]
@@ -879,6 +955,7 @@ def run_learn_ask(request: dict, config: EngineConfig | None = None) -> dict:
             "unknowns": store.get("unknowns") or [],
             "scanLimits": [],
             "partial": False,
+            "citedLines": [],
         }
     if store.get("evidenceRevision") and pack.get("revision") and store.get("evidenceRevision") != pack.get("revision"):
         mark_stale(store, pack["revision"])
@@ -898,6 +975,7 @@ def run_learn_ask(request: dict, config: EngineConfig | None = None) -> dict:
             "matches": matches,
             "result": "More than one name matched. Choose one.",
             "citations": [],
+            "citedLines": [],
             "unknowns": [],
             "reused": False,
         }
@@ -917,6 +995,7 @@ def run_learn_ask(request: dict, config: EngineConfig | None = None) -> dict:
             "name": name,
             "result": "The scan never found that name. It stayed unknown.",
             "citations": [],
+            "citedLines": [],
             "unknowns": ["The scan never found X."],
             "reused": False,
         }
@@ -925,22 +1004,48 @@ def run_learn_ask(request: dict, config: EngineConfig | None = None) -> dict:
     usable = _notes_for_kind(related, kind)
     reused = False
     citations: list[dict] = []
+    cited_lines: list[dict] = []
     unknowns: list[str] = []
     answer = ""
     route = "local"
     api_answer = None
     api_provider = None
+    secret_values_early = list(secrets)
 
-    if usable:
+    corrections = [note for note in usable if _correction_text(note)]
+    supported_notes = [
+        note
+        for note in usable
+        if not _correction_text(note) and _note_supported(note, pack, secret_values_early)
+    ]
+    chosen_notes = corrections or supported_notes
+
+    if chosen_notes:
         reused = True
-        chosen = usable[0]
-        if chosen.get("correction"):
-            answer = str(chosen["correction"])
-        else:
-            answer = str(chosen.get("claim") or "")
-        citations = list(chosen.get("citations") or [])
-        store_note = chosen
-        store_note["reused"] = True
+        answers: list[str] = []
+        seen_citations: set[tuple[str, int]] = set()
+        seen_lines: set[tuple[str, int]] = set()
+        for chosen in chosen_notes:
+            text = _correction_text(chosen) or str(chosen.get("claim") or "")
+            if text and text not in answers:
+                answers.append(text)
+            for citation in chosen.get("citations") or []:
+                if not isinstance(citation, dict):
+                    continue
+                path = str(citation.get("path") or "")
+                line = citation.get("line")
+                if path and isinstance(line, int) and (path, line) not in seen_citations:
+                    seen_citations.add((path, line))
+                    citations.append({"path": path, "line": line})
+            for record in _note_cited_lines(chosen, pack, secret_values_early):
+                key = (record["path"], record["line"])
+                if key not in seen_lines:
+                    seen_lines.add(key)
+                    cited_lines.append(record)
+            chosen["reused"] = True
+        answer = "\n".join(answers)
+        if not cited_lines:
+            cited_lines = _redacted_cited_lines(cited_line_records(pack, citations), secret_values_early)
     else:
         question = {
             "does": f"What does {name} do? What can a person already do with it in this project?",
@@ -958,6 +1063,7 @@ def run_learn_ask(request: dict, config: EngineConfig | None = None) -> dict:
                     "question": question,
                     "claim": checked["claim"],
                     "citations": checked["citations"],
+                    "citedLines": list(checked.get("citedLines") or []),
                     "hypothesis": checked["hypothesis"],
                     "unknown": False,
                     "status": "accepted",
@@ -968,10 +1074,16 @@ def run_learn_ask(request: dict, config: EngineConfig | None = None) -> dict:
                 upsert_note(store, note)
                 answer = checked["claim"]
                 citations = checked["citations"]
+                cited_lines = list(checked.get("citedLines") or [])
             else:
                 unknowns.append(f"No cited note answered {kind} for {name}.")
         else:
             unknowns.append("Nothing has been learned for this project yet.")
+        if not cited_lines:
+            cited_lines = _redacted_cited_lines(
+                cited_line_records(pack, citations) or cited_line_records(pack, _pack_citations_for_name(pack, name)),
+                secret_values_early,
+            )
 
     if not answer:
         if kind == "future":
@@ -984,6 +1096,8 @@ def run_learn_ask(request: dict, config: EngineConfig | None = None) -> dict:
                 answer = "The project already names this future work: " + "; ".join(ticket_bits[:4])
                 for item in pack.get("tickets") or []:
                     citations.extend(item.get("citations") or [])
+                if not cited_lines:
+                    cited_lines = _redacted_cited_lines(cited_line_records(pack, citations), secret_values_early)
             else:
                 unknowns.append("The project recorded no ticket, roadmap, or next event for this name.")
                 answer = "The future of this name stayed unknown. The project did not write a vision for it."
@@ -1028,6 +1142,7 @@ def run_learn_ask(request: dict, config: EngineConfig | None = None) -> dict:
         "name": name,
         "result": answer,
         "citations": citations,
+        "citedLines": cited_lines,
         "unknowns": list(dict.fromkeys(unknowns)),
         "reused": reused,
         "apiAnswer": api_answer,

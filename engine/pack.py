@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 
 from engine.secrets import contains_secret, find_secret_values, redact
@@ -317,6 +318,113 @@ def citations_in_pack(citations: list[dict], pack: dict) -> bool:
         if not path or not isinstance(line, int) or (path, line) not in index:
             return False
     return True
+
+
+_SUPPORT_STOP = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "of",
+        "in",
+        "on",
+        "at",
+        "to",
+        "for",
+        "and",
+        "or",
+        "as",
+        "by",
+        "with",
+        "this",
+        "that",
+        "it",
+        "its",
+        "from",
+        "into",
+        "than",
+        "then",
+    }
+)
+
+
+def cited_line_records(pack: dict, citations: list[dict] | None = None) -> list[dict]:
+    """Redacted cited-line records already on the pack. Not a source body."""
+    wanted: set[tuple[str, int]] = set()
+    for citation in citations or []:
+        if isinstance(citation, dict) and citation.get("path") and isinstance(citation.get("line"), int):
+            wanted.add((str(citation["path"]), int(citation["line"])))
+    found: list[dict] = []
+    seen: set[tuple[str, int]] = set()
+    for item in pack.get("citedLines") or []:
+        if not isinstance(item, dict):
+            continue
+        path = str(item.get("path") or "")
+        line = item.get("line")
+        text = str(item.get("text") or "").strip()
+        if not path or not isinstance(line, int) or not text:
+            continue
+        key = (path, line)
+        if wanted and key not in wanted:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append({"path": path, "line": line, "text": text})
+    return found
+
+
+def shown_line_texts(records: list[dict] | None) -> list[str]:
+    texts: list[str] = []
+    for item in records or []:
+        if isinstance(item, dict):
+            text = str(item.get("text") or "").strip()
+            if text:
+                texts.append(text)
+        elif isinstance(item, str) and item.strip():
+            texts.append(item.strip())
+    return texts
+
+
+def _support_tokens(text: str) -> list[str]:
+    return [
+        token
+        for token in re.findall(r"[A-Za-z0-9_]+", (text or "").lower())
+        if token not in _SUPPORT_STOP
+    ]
+
+
+def claim_stays_inside_shown_lines(claim: str, lines: list | None) -> bool:
+    """Deterministic support: the claim stays inside the shown redacted line."""
+    statement = (claim or "").strip()
+    evidence = " ".join(shown_line_texts(lines)).strip()
+    if not statement or not evidence:
+        return False
+    lowered = evidence.lower()
+    tokens = _support_tokens(statement)
+    if not tokens:
+        return statement.lower() in lowered
+    return all(token in lowered for token in tokens)
+
+
+def citations_supported_by_shown_lines(claim: str, citations: list[dict], pack: dict) -> bool:
+    """Membership is a first filter. Store only when each shown line supports the claim."""
+    if not citations_in_pack(citations, pack):
+        return False
+    records = cited_line_records(pack, citations)
+    shown = {(item["path"], item["line"]) for item in records}
+    for citation in citations:
+        key = (str(citation.get("path") or ""), int(citation.get("line") or 0))
+        if key not in shown:
+            return False
+    return claim_stays_inside_shown_lines(claim, shown_line_texts(records))
 
 
 def names_in_pack(pack: dict) -> set[str]:
