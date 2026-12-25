@@ -86,12 +86,21 @@ def chat_router(payload: dict) -> str:
         claim = "public sealed class Supplier"
         if "What does the shown declaration list for Supplier?" in user or "What does Supplier declare?" in user:
             claim = "sealed class Supplier"
+        if "How does Supplier link to Order?" in user:
+            citation = {"path": "src/Supplier.cs", "line": 12}
+            claim = "Supplier Order"
+        if "Does a cited method on Supplier throw or stay empty?" in user:
+            citation = {"path": "src/Supplier.cs", "line": 12}
+            claim = "UpdateDescription"
+        if "What is the shown name of Synthetic Shop?" in user:
+            citation = {"path": "docs/Purchasing.md", "line": 1}
+            claim = "Synthetic Shop"
         if "Name: Order" in user or ("Order.cs" in user and "Name: Supplier" not in user):
             citation = {"path": "src/Order.cs", "line": 8}
             claim = "public sealed class Order"
         if "Name: Supplier -> Order" in user:
             citation = {"path": "src/Supplier.cs", "line": 12}
-            claim = "public sealed class Supplier"
+            claim = "Supplier Order"
         return json.dumps(
             {
                 "claim": claim,
@@ -105,6 +114,15 @@ def chat_router(payload: dict) -> str:
         claim = "public sealed class Supplier"
         if "What does the shown declaration list for Supplier?" in user or "What does Supplier declare?" in user:
             claim = "sealed class Supplier"
+        if "How does Supplier link to Order?" in user:
+            citation = {"path": "src/Supplier.cs", "line": 12}
+            claim = "Supplier Order"
+        if "Does a cited method on Supplier throw or stay empty?" in user:
+            citation = {"path": "src/Supplier.cs", "line": 12}
+            claim = "UpdateDescription"
+        if "What is the shown name of Synthetic Shop?" in user:
+            citation = {"path": "docs/Purchasing.md", "line": 1}
+            claim = "Synthetic Shop"
         if "Name: Order" in user:
             citation = {"path": "src/Order.cs", "line": 8}
             claim = "public sealed class Order"
@@ -172,7 +190,7 @@ class EngineCliTests(unittest.TestCase):
     def test_version(self):
         result = run_engine(["--version"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "Engine 0.3.9")
+        self.assertEqual(result.stdout.strip(), "Engine 0.3.10")
 
     def test_runtime_identity(self):
         result = run_engine(["--runtime-identity"])
@@ -180,7 +198,7 @@ class EngineCliTests(unittest.TestCase):
         document = json.loads(result.stdout)
         self.assertEqual(document["schema"], "engine.identity.v1")
         self.assertEqual(document["tool"], "engine")
-        self.assertEqual(document["version"], "0.3.9")
+        self.assertEqual(document["version"], "0.3.10")
         self.assertEqual(document["product"], "Engine")
 
 
@@ -496,7 +514,10 @@ def sample_pack(secret: str | None = None) -> dict:
             }
         ],
         "citedLines": [
+            {"path": "docs/Purchasing.md", "line": 1, "text": "Synthetic Shop purchasing"},
             {"path": "src/Supplier.cs", "line": 12, "text": "public sealed class Supplier"},
+            {"path": "src/Supplier.cs", "line": 13, "text": "{"},
+            {"path": "src/Supplier.cs", "line": 14, "text": "public Order Order { get; set; }"},
             {"path": "src/Order.cs", "line": 8, "text": "public sealed class Order"},
             {"path": "docs/Purchasing.md", "line": 3, "text": "Purchasing records suppliers"},
             {"path": "docs/Purchasing.md", "line": 4, "text": "SupplierListed is a purchasing event"},
@@ -522,16 +543,17 @@ class EngineLearnTests(unittest.TestCase):
         self.api.stop()
         self.temp.cleanup()
 
-    def learn(self, pack: dict, reviewed: bool = True, allow_api: bool = False):
-        body = json.dumps(
-            {
-                "schema": "engine.learn.v1",
-                "caller": "adapt",
-                "reviewed": reviewed,
-                "allowApi": allow_api,
-                "pack": pack,
-            }
-        )
+    def learn(self, pack: dict, reviewed: bool = True, allow_api: bool = False, session_id: str = ""):
+        payload = {
+            "schema": "engine.learn.v1",
+            "caller": "adapt",
+            "reviewed": reviewed,
+            "allowApi": allow_api,
+            "pack": pack,
+        }
+        if session_id:
+            payload["sessionId"] = session_id
+        body = json.dumps(payload)
         result = run_engine(["learn"], stdin=body, env=self.env)
         return result, json.loads(result.stdout)
 
@@ -1139,7 +1161,8 @@ class EngineLearnTests(unittest.TestCase):
         parsed = parse_pack(pack)
         chunks = len(pack_brief_chunks(parsed))
         asked, _not_yet = build_learn_questions(parsed)
-        return chunks, len(asked), chunks + len(asked)
+        questions = min(12, len(asked))
+        return chunks, questions, chunks + questions
 
     def test_ollama_chat_timeout_is_300_seconds(self):
         self.assertEqual(CHAT_TIMEOUT, 300.0)
@@ -1289,9 +1312,11 @@ class EngineLearnTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(document["notes"], 0)
         unknown = self._unknown_supplier_note()
-        self.assertEqual(unknown["reason"], REASON_CITATIONS)
+        self.assertEqual(unknown["reason"], REASON_STUDENT_UNKNOWN)
         self.assertEqual(unknown["claim"], "")
-        self.assertTrue(unknown.get("citedLines") or unknown.get("citations") is not None)
+        self.assertTrue(unknown.get("citedLines"))
+        shown_paths = {str(item.get("path") or "") for item in unknown.get("citedLines") or []}
+        self.assertEqual(shown_paths, {"src/Supplier.cs"})
 
         def student_json_router(payload: dict) -> str:
             system = (payload.get("messages") or [{}])[0].get("content") or ""
@@ -1483,11 +1508,12 @@ class EngineLearnTests(unittest.TestCase):
         pack = sample_pack()
         pack["surface"] = ["HTTP controllers: Authentication"]
         pack["citedLines"] = [
-            {"path": "src/Supplier.cs", "line": 12, "text": "public sealed class Supplier"}
+            {"path": "docs/Purchasing.md", "line": 1, "text": "Synthetic Shop Authentication controller"},
+            {"path": "src/Supplier.cs", "line": 12, "text": "public sealed class Supplier"},
         ]
         parsed = parse_pack(pack)
         self.assertEqual(parsed["surface"], ["HTTP controllers: Authentication"])
-        self.assertEqual(parsed["citedLines"][0]["text"], "public sealed class Supplier")
+        self.assertEqual(parsed["citedLines"][1]["text"], "public sealed class Supplier")
         self.assertIn("HTTP controllers: Authentication", pack_brief(parsed))
         planned, _not_yet = build_learn_questions(parsed)
         self.assertIn("What HTTP controllers or entry files are shown for Synthetic Shop?", [item["question"] for item in planned])
@@ -1649,7 +1675,7 @@ class EngineLearnTests(unittest.TestCase):
 
     def test_first_pass_shows_redacted_cited_line(self):
         pack = sample_pack()
-        pack["citedLines"][0]["text"] = f"public sealed class Supplier {{ api_key={PLANTED_SECRET}; }}"
+        pack["citedLines"][1]["text"] = f"public sealed class Supplier {{ api_key={PLANTED_SECRET}; }}"
         result, document = self.learn(pack)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(document["ok"])
@@ -1703,12 +1729,12 @@ class EngineLearnTests(unittest.TestCase):
         result, document = self._learn_with_chat(unsupported_router)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(document["notes"], 0)
-        shown = [note for note in self._supplier_notes() if note.get("claim")]
-        self.assertTrue(shown)
-        self.assertEqual(shown[0]["claim"], "Supplier records purchasing contacts for this shop.")
-        self.assertEqual(shown[0]["reason"], REASON_SUPPORT)
-        self.assertTrue(shown[0].get("citedLines"))
-        self.assertEqual(shown[0]["status"], "proposed")
+        hidden = [note for note in self._supplier_notes() if note.get("reason") == REASON_SUPPORT]
+        self.assertTrue(hidden)
+        self.assertEqual(hidden[0]["claim"], "")
+        self.assertEqual(hidden[0]["status"], "unknown")
+        self.assertTrue(hidden[0].get("citedLines"))
+        self.assertFalse(any(note.get("claim") == "Supplier records purchasing contacts for this shop." for note in self._supplier_notes()))
 
     def test_later_ask_retrieves_needed_cited_slices(self):
         learned, document = self.learn(sample_pack())
@@ -1937,6 +1963,194 @@ class EngineLearnTests(unittest.TestCase):
         self.assertEqual(saved["status"], "accepted")
         self.assertTrue(saved.get("confirmed"))
         self.assertEqual(saved["claim"], note["claim"])
+
+    def test_empty_citations_do_not_show_the_first_pack_block(self):
+        from engine.pack import cited_line_excerpts, cited_line_records
+
+        parsed = parse_pack(sample_pack())
+        self.assertEqual(cited_line_records(parsed, []), [])
+        self.assertEqual(cited_line_excerpts(parsed), [])
+
+    def test_name_lookup_matches_exactly_not_by_substring(self):
+        from engine.pack import cited_line_excerpts
+
+        pack = sample_pack()
+        pack["entities"].append(
+            {
+                "name": "ISupplierRepository",
+                "kind": "type",
+                "area": "Purchasing",
+                "facts": ["ISupplierRepository lists Supplier."],
+                "citations": [{"path": "src/ISupplierRepository.cs", "line": 4, "revision": "REV1"}],
+            }
+        )
+        pack["citedLines"].extend(
+            [
+                {"path": "src/ISupplierRepository.cs", "line": 4, "text": "public interface ISupplierRepository"},
+                {"path": "src/ISupplierRepository.cs", "line": 5, "text": "{"},
+                {"path": "src/ISupplierRepository.cs", "line": 6, "text": "Supplier Load();"},
+            ]
+        )
+        parsed = parse_pack(pack)
+        excerpts = cited_line_excerpts(parsed, "Supplier")
+        self.assertTrue(any("src/Supplier.cs" in item for item in excerpts))
+        self.assertFalse(any("ISupplierRepository.cs" in item for item in excerpts))
+        interface = cited_line_excerpts(
+            parsed, "ISupplierRepository", [{"path": "src/ISupplierRepository.cs", "line": 4}]
+        )
+        self.assertTrue(any("ISupplierRepository.cs" in item for item in interface))
+        self.assertFalse(any("src/Supplier.cs:" in item for item in interface))
+
+    def test_throw_question_needs_a_throw_or_empty_method(self):
+        planned, _not_yet = build_learn_questions(parse_pack(sample_pack()))
+        questions = [item["question"] for item in planned]
+        self.assertNotIn("Does a cited method on Supplier throw or stay empty?", questions)
+        pack = sample_pack()
+        pack["citedLines"].append(
+            {"path": "src/Supplier.cs", "line": 15, "text": "public void UpdateDescription() { }"}
+        )
+        planned, _not_yet = build_learn_questions(parse_pack(pack))
+        self.assertIn(
+            "Does a cited method on Supplier throw or stay empty?",
+            [item["question"] for item in planned],
+        )
+
+    def test_project_name_question_needs_the_name_on_a_shown_line(self):
+        pack = sample_pack()
+        pack["citedLines"] = [item for item in pack["citedLines"] if "Synthetic Shop" not in item["text"]]
+        planned, _not_yet = build_learn_questions(parse_pack(pack))
+        self.assertNotIn(
+            "What is the shown name of Synthetic Shop?",
+            [item["question"] for item in planned],
+        )
+
+    def test_each_question_is_asked_once(self):
+        planned, _not_yet = build_learn_questions(parse_pack(sample_pack()))
+        questions = [item["question"] for item in planned]
+        self.assertEqual(len(questions), len(set(questions)))
+        self.assertEqual(questions.count("How does Supplier link to Order?"), 1)
+
+    def test_citation_path_matches_the_shown_lines(self):
+        pack = sample_pack()
+        pack["entities"].append(
+            {
+                "name": "ISupplierRepository",
+                "kind": "type",
+                "area": "Purchasing",
+                "facts": ["ISupplierRepository lists Supplier."],
+                "citations": [{"path": "src/ISupplierRepository.cs", "line": 4, "revision": "REV1"}],
+            }
+        )
+        pack["links"].append(
+            {
+                "from": "Supplier",
+                "to": "ISupplierRepository",
+                "kind": "uses",
+                "citations": [{"path": "src/ISupplierRepository.cs", "line": 4, "revision": "REV1"}],
+            }
+        )
+        pack["citedLines"].extend(
+            [
+                {"path": "src/ISupplierRepository.cs", "line": 4, "text": "public interface ISupplierRepository"},
+                {"path": "src/ISupplierRepository.cs", "line": 5, "text": "{"},
+                {"path": "src/ISupplierRepository.cs", "line": 6, "text": "Supplier Load();"},
+            ]
+        )
+
+        def empty_citation_router(payload: dict) -> str:
+            system = (payload.get("messages") or [{}])[0].get("content") or ""
+            user = (payload.get("messages") or [{}, {}])[1].get("content") or ""
+            if "local student" in system or "local teacher" in system:
+                claim = "Supplier ISupplierRepository"
+                if "What does the shown declaration list for ISupplierRepository?" in user:
+                    claim = "public interface ISupplierRepository"
+                body = {
+                    "claim": claim,
+                    "citations": [],
+                    "hypothesis": False,
+                    "unknown": False,
+                }
+                if "local teacher" in system:
+                    body.update({"keep": True, "reason": "cited"})
+                return json.dumps(body)
+            return chat_router(payload)
+
+        self.ollama.stop()
+        self.ollama = RecordingServer(ollama_handler([SANITIZER, OVERSEER], empty_citation_router)).start()
+        write_config(self.config_path, self.ollama.url, self.api.url + "/v1/chat")
+        result, document = self.learn(pack, session_id="sess-cite")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        stored = json.loads(self.store_text())
+        link_notes = [
+            note
+            for note in stored["notes"]
+            if note.get("question") == "How does Supplier link to ISupplierRepository?"
+        ]
+        self.assertTrue(link_notes)
+        for note in link_notes:
+            paths = {str(item.get("path") or "") for item in note.get("citedLines") or []}
+            self.assertEqual(paths, {"src/ISupplierRepository.cs"})
+            cite_paths = {str(item.get("path") or "") for item in note.get("citations") or []}
+            self.assertEqual(cite_paths, {"src/ISupplierRepository.cs"})
+
+    def test_session_asks_a_short_batch_and_the_next_session_continues(self):
+        pack = large_pack()
+        first, first_document = self.learn(pack, session_id="sess-one")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        stored = json.loads(self.store_text())
+        first_notes = [note for note in stored["notes"] if note.get("sessionId") == "sess-one"]
+        self.assertGreaterEqual(len(first_notes), 10)
+        self.assertLessEqual(len(first_notes), 15)
+        self.assertEqual(first_document.get("asked"), len(first_notes))
+        first_questions = {note.get("question") for note in first_notes}
+        second, second_document = self.learn(pack, session_id="sess-two")
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        stored = json.loads(self.store_text())
+        second_notes = [note for note in stored["notes"] if note.get("sessionId") == "sess-two"]
+        self.assertGreaterEqual(len(second_notes), 1)
+        self.assertLessEqual(len(second_notes), 15)
+        second_questions = {note.get("question") for note in second_notes}
+        self.assertFalse(first_questions & second_questions)
+        listed = run_engine(
+            ["notes"],
+            stdin=json.dumps(
+                {
+                    "schema": "engine.notes.v1",
+                    "caller": "adapt",
+                    "projectKey": "synthetic-shop",
+                    "action": "list",
+                    "sessionId": "sess-two",
+                }
+            ),
+            env=self.env,
+        )
+        self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
+        listed_notes = json.loads(listed.stdout)["notes"]
+        self.assertTrue(listed_notes)
+        self.assertTrue(all(note.get("sessionId") == "sess-two" for note in listed_notes))
+        self.assertEqual(second_document.get("sessionId"), "sess-two")
+
+    def test_delete_session_removes_that_session_notes(self):
+        learned, _document = self.learn(sample_pack(), session_id="sess-del")
+        self.assertEqual(learned.returncode, 0, learned.stdout + learned.stderr)
+        stored = json.loads(self.store_text())
+        self.assertTrue(any(note.get("sessionId") == "sess-del" for note in stored["notes"]))
+        deleted = run_engine(
+            ["notes"],
+            stdin=json.dumps(
+                {
+                    "schema": "engine.notes.v1",
+                    "caller": "adapt",
+                    "projectKey": "synthetic-shop",
+                    "action": "deleteSession",
+                    "sessionId": "sess-del",
+                }
+            ),
+            env=self.env,
+        )
+        self.assertEqual(deleted.returncode, 0, deleted.stdout + deleted.stderr)
+        stored = json.loads(self.store_text())
+        self.assertFalse(any(note.get("sessionId") == "sess-del" for note in stored["notes"]))
 
 
 def large_pack() -> dict:

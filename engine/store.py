@@ -183,8 +183,12 @@ def find_notes(store: dict, name: str, kind: str | None = None, revision: str | 
     return found
 
 
-def list_notes(store: dict) -> list[dict]:
-    return [note for note in store.get("notes") or [] if isinstance(note, dict)]
+def list_notes(store: dict, session_id: str = "") -> list[dict]:
+    notes = [note for note in store.get("notes") or [] if isinstance(note, dict)]
+    wanted = (session_id or "").strip()
+    if not wanted:
+        return notes
+    return [note for note in notes if str(note.get("sessionId") or "") == wanted]
 
 
 def correct_note(store: dict, note_id_value: str, text: str) -> dict:
@@ -234,3 +238,14 @@ def delete_note(store: dict, note_id_value: str) -> None:
     if len(kept) == len(notes):
         raise StoreError("No note matched that id.", "missing_note")
     store["notes"] = kept
+
+
+def delete_session_notes(store: dict, session_id: str) -> int:
+    wanted = (session_id or "").strip()
+    if not wanted:
+        raise StoreError("Delete session needs a session id.", "invalid_learn")
+    notes = [note for note in store.get("notes") or [] if isinstance(note, dict)]
+    kept = [note for note in notes if str(note.get("sessionId") or "") != wanted]
+    removed = len(notes) - len(kept)
+    store["notes"] = kept
+    return removed
