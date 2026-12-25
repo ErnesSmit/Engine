@@ -28,6 +28,7 @@ from engine.pack import (
 from engine.secrets import contains_secret, find_secret_values, redact
 from engine.store import (
     StoreError,
+    confirm_note,
     correct_note,
     delete_note,
     find_notes,
@@ -35,6 +36,7 @@ from engine.store import (
     load_store,
     mark_stale,
     note_id,
+    reject_note,
     save_store,
     upsert_note,
 )
@@ -51,23 +53,26 @@ LEARN_PROGRESS_PREFIX = "engine.learn.progress "
 MAX_ENTITIES = 8
 MAX_LINKS = 8
 MAX_QUESTIONS = 36
+MAX_RETRIES = 2
 
 STUDENT_SYSTEM = """You are Engine's local student.
-Read the cited evidence pack and the shown redacted cited lines.
+Read the cited evidence pack and the shown redacted declaration block.
 Answer one narrow question about one named thing.
-The claim must stay inside the shown cited line. Use only that line and the pack.
+The claim must stay inside the shown declaration block. Use only those lines and the pack.
 Return one JSON object with keys: claim, citations, hypothesis, unknown.
 claim is a short cited statement, or an empty string.
 citations is a list of objects with path and line from the pack.
 hypothesis is true when the claim is a guess.
-unknown is true when the shown line does not support a claim.
+unknown is true when the shown block does not support a claim.
+If rejected answers are listed, do not repeat them. Give a different reading of the shown lines.
 Do not invent citations. Do not copy secrets. Static references are not runtime proof."""
 
 TEACHER_SYSTEM = """You are Engine's local teacher.
-Check the student's note against the cited pack and the shown redacted cited lines.
-The claim must stay inside the shown cited line. A path and line in the pack is only a first filter.
+Check the student's note against the cited pack and the shown redacted declaration block.
+The claim must stay inside the shown declaration block. A path and line in the pack is only a first filter.
 Return one JSON object with keys: keep, claim, citations, hypothesis, unknown, reason.
 keep is a JSON boolean. You may reject. Your keep does not certify the claim.
+The person confirms or rejects the shown answer. Do not blank a claim the person still needs to see.
 Reject an uncited claim. Keep a missing fact as unknown.
 Never treat a static reference as runtime proof.
 Never treat this note as a Survey gate, a Ship pass, or a Forge sandbox match."""
@@ -109,7 +114,14 @@ def parse_learn(raw: Any) -> dict:
         pack = parse_pack(raw.get("pack"))
     except PackError as exc:
         raise AskError(str(exc), exc.code, 2) from exc
-    return {"caller": caller.strip(), "pack": pack, "reviewed": True, "allowApi": False}
+    retry_id = str(raw.get("retryId") or raw.get("retry_id") or "").strip()
+    return {
+        "caller": caller.strip(),
+        "pack": pack,
+        "reviewed": True,
+        "allowApi": False,
+        "retryId": retry_id,
+    }
 
 
 def parse_learn_ask(raw: Any) -> dict:
@@ -159,8 +171,8 @@ def parse_notes(raw: Any) -> dict:
         raise AskError("Notes field caller is required.", "invalid_learn", 2)
     if not isinstance(project_key, str) or not project_key.strip():
         raise AskError("Notes field projectKey is required.", "invalid_learn", 2)
-    if action not in {"list", "correct", "delete"}:
-        raise AskError("Notes action must be list, correct, or delete.", "invalid_learn", 2)
+    if action not in {"list", "correct", "delete", "confirm", "reject"}:
+        raise AskError("Notes action must be list, correct, delete, confirm, or reject.", "invalid_learn", 2)
     return {
         "caller": caller.strip(),
         "projectKey": project_key.strip(),
@@ -238,6 +250,9 @@ REASON_SUPPORT = "cited line does not support the claim"
 REASON_STUDENT_UNKNOWN = "student unknown"
 REASON_TEACHER_KEEP = "teacher keep false"
 REASON_TEACHER_JSON = "teacher JSON unusable"
+REASON_REJECTED = "person rejected the shown answer"
+REASON_RETRY_BOUND = "retry bound reached"
+REASON_REPEAT = "same rejected answer was not offered again"
 
 
 def _error_code(exc: BaseException) -> str:
@@ -288,7 +303,7 @@ def _pack_citations_for_name(pack: dict, name: str) -> list[dict]:
 
 
 def build_learn_questions(pack: dict) -> tuple[list[dict], list[str]]:
-    """Build Learn questions from this pack's names, facts, links, and visible gaps."""
+    """Build Learn questions the shown declaration block can settle."""
     planned: list[dict] = []
     not_yet: list[str] = []
 
@@ -305,10 +320,10 @@ def build_learn_questions(pack: dict) -> tuple[list[dict], list[str]]:
         planned.append(item)
 
     project = str(pack.get("project") or "Local project")
-    add(project, f"What is {project}?", "does", _pack_citations_for_name(pack, project))
+    add(project, f"What is the shown name of {project}?", "does", _pack_citations_for_name(pack, project))
     surface = [str(item) for item in (pack.get("surface") or []) if item]
     if surface:
-        add(project, f"What can a person already do in {project}?", "does", _pack_citations_for_name(pack, project))
+        add(project, f"What HTTP controllers or entry files are shown for {project}?", "does", _pack_citations_for_name(pack, project))
 
     entities = list(pack.get("entities") or [])
     for entity in entities[MAX_ENTITIES:]:
@@ -318,24 +333,29 @@ def build_learn_questions(pack: dict) -> tuple[list[dict], list[str]]:
         if not name:
             continue
         citations = list(entity.get("citations") or [])
-        add(name, f"What is {name}?", "does", citations)
-        facts = [str(fact) for fact in (entity.get("facts") or []) if fact]
-        if any("declar" in fact.lower() or "holds" in fact.lower() for fact in facts) or facts:
-            add(name, f"What does {name} declare?", "does", citations)
+        add(name, f"What does the shown declaration list for {name}?", "does", citations)
+        block = " ".join(cited_line_excerpts(pack, name, citations)).lower()
+        if any(token in block for token in ("throw", "notimplemented", "{", "}", "=>")):
+            add(name, f"Does a cited method on {name} throw or stay empty?", "does", citations)
         for link in pack.get("links") or []:
             source = str(link.get("from") or "")
             target = str(link.get("to") or "")
             if name not in {source, target}:
                 continue
             other = target if source == name else source
-            add(name, f"How does {name} link to {other}?", "link", list(link.get("citations") or citations))
+            shown = " ".join(
+                cited_line_excerpts(pack, name, list(link.get("citations") or citations))
+                + cited_line_excerpts(pack, other, _pack_citations_for_name(pack, other))
+            ).lower()
+            if name.lower() in shown and other.lower() in shown:
+                add(name, f"How does {name} link to {other}?", "link", list(link.get("citations") or citations))
         mentioned = False
         for key in ("docs", "tickets", "domain"):
             if any(_item_mentions(item, name) for item in (pack.get(key) or []) if isinstance(item, dict)):
                 mentioned = True
                 break
         if mentioned:
-            add(name, f"What do the docs, tickets, or domain labels already say about {name}?", "does", citations)
+            add(name, f"What do the shown docs, tickets, or domain lines say about {name}?", "does", citations)
         if _visible_gap(pack, name):
             add(name, f"What cited gap is visible for {name}?", "improve", citations)
 
@@ -465,21 +485,34 @@ def _learn_checked_for_question(
     secret_values: list[str],
     *,
     followup: bool = False,
+    rejected: list[str] | None = None,
 ) -> dict:
     """Student then teacher. A timeout or other chat error becomes an unknown note."""
     try:
-        proposed = _student_note(config, pack, name, question, secret_values, followup=followup)
+        proposed = _student_note(
+            config, pack, name, question, secret_values, followup=followup, rejected=rejected
+        )
     except AskError as exc:
         if _is_retryable_learn_chat_error(exc):
             return _unknown_checked(secret_values)
         raise
     try:
         return _teacher_check(
-            config, pack, name, question, proposed, secret_values, followup=followup
+            config, pack, name, question, proposed, secret_values, followup=followup, rejected=rejected
         )
     except AskError as exc:
         if _is_retryable_learn_chat_error(exc):
-            return _unknown_checked(secret_values)
+            checked = _unknown_checked(secret_values)
+            if str(proposed.get("claim") or "").strip():
+                checked["claim"] = proposed.get("claim") or ""
+                checked["citations"] = list(proposed.get("citations") or [])
+                checked["citedLines"] = _redacted_cited_lines(
+                    cited_line_records(pack, checked["citations"]) or cited_line_records(pack),
+                    secret_values,
+                )
+                checked["show"] = True
+                checked["unknown"] = False
+            return checked
         raise
 
 
@@ -489,21 +522,39 @@ def _learn_checked_with_followup(
     name: str,
     question: str,
     secret_values: list[str],
+    rejected: list[str] | None = None,
 ) -> dict:
-    first = _learn_checked_for_question(config, pack, name, question, secret_values)
-    if first.get("reason") == REASON_CHAT_FAILED:
+    first = _learn_checked_for_question(
+        config, pack, name, question, secret_values, rejected=rejected
+    )
+    if first.get("reason") == REASON_CHAT_FAILED and not first.get("claim"):
         return first
-    needs_followup = (not first.get("keep")) or _thin_keep(name, str(first.get("claim") or ""))
+    claim = str(first.get("claim") or "")
+    blocked = list(rejected or [])
+    if claim and _claim_was_rejected(claim, blocked):
+        first["claim"] = ""
+        first["show"] = False
+        first["reason"] = REASON_REPEAT
+    needs_followup = (not str(first.get("claim") or "").strip()) or _thin_keep(name, str(first.get("claim") or ""))
+    if rejected:
+        needs_followup = True
     if not needs_followup:
         return first
     second = _learn_checked_for_question(
-        config, pack, name, question, secret_values, followup=True
+        config, pack, name, question, secret_values, followup=True, rejected=blocked
     )
-    if second.get("keep"):
+    second_claim = str(second.get("claim") or "")
+    if second_claim and not _claim_was_rejected(second_claim, blocked):
         return second
-    if first.get("keep"):
+    if str(first.get("claim") or "").strip() and not _claim_was_rejected(str(first.get("claim") or ""), blocked):
         return first
-    return second
+    if second_claim and _claim_was_rejected(second_claim, blocked):
+        second["claim"] = ""
+        second["show"] = False
+        second["reason"] = REASON_REPEAT
+        second["citedLines"] = list(second.get("citedLines") or first.get("citedLines") or [])
+        second["citations"] = list(second.get("citations") or first.get("citations") or [])
+    return second if second.get("citedLines") or first.get("citedLines") else first
 
 
 def _sanitize_pack(
@@ -597,6 +648,25 @@ def _note_supported(note: dict, pack: dict | None, secret_values: list[str] | No
     return claim_stays_inside_shown_lines(claim, shown_line_texts(records))
 
 
+def _rejected_answers(note: dict | None) -> list[str]:
+    if not note:
+        return []
+    found: list[str] = []
+    for item in note.get("rejectedAnswers") or []:
+        text = str(item).strip()
+        if text and text not in found:
+            found.append(text)
+    return found
+
+
+def _same_answer(left: str, right: str) -> bool:
+    return " ".join((left or "").lower().split()) == " ".join((right or "").lower().split())
+
+
+def _claim_was_rejected(claim: str, rejected: list[str]) -> bool:
+    return any(_same_answer(claim, item) for item in rejected)
+
+
 def _question_user(
     pack: dict,
     name: str,
@@ -605,12 +675,19 @@ def _question_user(
     *,
     followup: bool = False,
     student_note: dict | None = None,
+    rejected: list[str] | None = None,
 ) -> str:
     lines = [f"Name: {name}", f"Question: {question}"]
     if student_note is not None:
         lines.append(f"Student note:\n{json.dumps(student_note, sort_keys=True)}")
     if followup:
         lines.append("Follow-up: yes")
+        lines.append("Look at the cited lines again. Give a different reading of those lines.")
+    blocked = [item for item in (rejected or []) if item]
+    if blocked:
+        lines.append("Rejected answers:")
+        lines.extend(f"- {item}" for item in blocked)
+        lines.append("Do not repeat a rejected answer.")
     citations = None
     if student_note is not None:
         citations = [item for item in (student_note.get("citations") or []) if isinstance(item, dict)]
@@ -630,8 +707,9 @@ def _student_note(
     secret_values: list[str],
     *,
     followup: bool = False,
+    rejected: list[str] | None = None,
 ) -> dict:
-    user = _question_user(pack, name, question, secret_values, followup=followup)
+    user = _question_user(pack, name, question, secret_values, followup=followup, rejected=rejected)
     text = _learn_chat(config, config.sanitizer_model, STUDENT_SYSTEM, user)
     json_unusable = False
     try:
@@ -663,6 +741,7 @@ def _teacher_check(
     secret_values: list[str],
     *,
     followup: bool = False,
+    rejected: list[str] | None = None,
 ) -> dict:
     user = _question_user(
         pack,
@@ -671,6 +750,7 @@ def _teacher_check(
         secret_values,
         followup=followup,
         student_note=proposed,
+        rejected=rejected,
     )
     text = _learn_chat(config, config.overseer_model, TEACHER_SYSTEM, user)
     teacher_json_unusable = False
@@ -686,21 +766,27 @@ def _teacher_check(
     cleaned_citations = _model_citations(citations)
     cited = citations_in_pack(cleaned_citations, pack)
     teacher_keep = _teacher_keep_flag(checked)
-    claim = checked.get("claim") if isinstance(checked.get("claim"), str) else proposed.get("claim") or ""
+    claim = checked.get("claim") if isinstance(checked.get("claim"), str) else ""
+    if not str(claim).strip():
+        claim = proposed.get("claim") or ""
     claim = redact(str(claim), secret_values)
+    if not cleaned_citations:
+        cleaned_citations = _model_citations(proposed.get("citations"))
     # Membership is a first filter. Teacher keep may reject. It does not certify.
-    # The shown redacted line must support the claim. The student and teacher are not the support judge.
-    supported = citations_supported_by_shown_lines(claim, cleaned_citations, pack)
-    keep = (
-        teacher_keep
-        and cited
-        and supported
-        and not teacher_json_unusable
-        and not bool(proposed.get("jsonUnusable"))
+    # The person sees the prediction even when the shown block does not support it.
+    supported = citations_supported_by_shown_lines(claim, cleaned_citations, pack) if cleaned_citations else False
+    if not supported and claim:
+        records = cited_line_records(pack, cleaned_citations) or cited_line_records(pack)
+        supported = claim_stays_inside_shown_lines(claim, shown_line_texts(records))
+    cited_lines = _redacted_cited_lines(
+        cited_line_records(pack, cleaned_citations) or cited_line_records(pack, _pack_citations_for_name(pack, name)),
+        secret_values,
     )
+    if not cited_lines:
+        cited_lines = _redacted_cited_lines(cited_line_records(pack), secret_values)[:16]
+    show = bool(claim.strip())
     reason = str(checked.get("reason") or "")
-    cited_lines = _redacted_cited_lines(cited_line_records(pack, cleaned_citations), secret_values) if keep else []
-    if not keep:
+    if not show:
         reason = _reject_reason(
             student_json_unusable=bool(proposed.get("jsonUnusable")),
             teacher_json_unusable=teacher_json_unusable,
@@ -709,17 +795,27 @@ def _teacher_check(
             teacher_keep=teacher_keep,
             student_unknown=bool(proposed.get("unknown")),
         )
-        claim = ""
-        cleaned_citations = []
-        cited_lines = []
+    elif bool(proposed.get("jsonUnusable")):
+        reason = REASON_STUDENT_JSON
+    elif teacher_json_unusable:
+        reason = REASON_TEACHER_JSON
+    elif not supported:
+        reason = REASON_SUPPORT
+    elif not teacher_keep:
+        reason = REASON_TEACHER_KEEP
+    elif bool(proposed.get("unknown")):
+        reason = REASON_STUDENT_UNKNOWN
     return {
-        "keep": keep,
-        "claim": claim if keep else "",
-        "citations": cleaned_citations if keep else [],
+        "keep": False,
+        "show": show,
+        "supported": supported,
+        "claim": claim if show else "",
+        "citations": cleaned_citations if show else cleaned_citations,
         "citedLines": cited_lines,
         "hypothesis": bool(checked.get("hypothesis") or proposed.get("hypothesis")),
-        "unknown": not keep,
+        "unknown": not show,
         "reason": redact(reason, secret_values),
+        "teacherKeep": teacher_keep,
     }
 
 
@@ -768,22 +864,129 @@ def _skip_learned_question(store: dict, project_key: str, name: str, question: s
             and note.get("evidenceRevision") == revision
         ):
             continue
-        if note.get("status") == "accepted" and note.get("citations") and _note_supported(note, None):
+        if note.get("status") == "accepted" and (note.get("confirmed") or note.get("citations")):
+            return note
+        if note.get("status") == "proposed" and str(note.get("claim") or "").strip():
             return note
     return None
+
+
+def _prediction_note(
+    cleaned: dict,
+    item: dict,
+    checked: dict,
+    secret_values: list[str],
+    previous: dict | None = None,
+) -> dict:
+    name = str(item.get("name") or "")
+    question = str(item.get("question") or "")
+    citations = [cite for cite in (checked.get("citations") or item.get("citations") or []) if isinstance(cite, dict)]
+    cited_lines = list(checked.get("citedLines") or [])
+    if not cited_lines:
+        cited_lines = _redacted_cited_lines(
+            cited_line_records(cleaned, citations) or cited_line_records(cleaned, item.get("citations") or []),
+            secret_values,
+        )
+    claim = str(checked.get("claim") or "")
+    rejected = _rejected_answers(previous)
+    if claim and _claim_was_rejected(claim, rejected):
+        claim = ""
+        checked = dict(checked)
+        checked["reason"] = REASON_REPEAT
+    show = bool(claim.strip())
+    retry_count = int((previous or {}).get("retryCount") or 0)
+    status = "proposed" if show else "unknown"
+    if previous and previous.get("status") == "rejected" and retry_count > MAX_RETRIES and not show:
+        status = "unknown"
+    note = {
+        "id": note_id(cleaned["projectKey"], name, question, cleaned["revision"]),
+        "name": name,
+        "kind": str(item.get("kind") or _kind_for_question(question)),
+        "question": question,
+        "claim": claim,
+        "citations": citations if (show or cited_lines) else citations,
+        "citedLines": cited_lines,
+        "hypothesis": bool(checked.get("hypothesis")),
+        "unknown": not show,
+        "status": status,
+        "reason": checked.get("reason") or "",
+        "evidenceRevision": cleaned["revision"],
+        "pinned": False,
+        "stale": False,
+        "retryCount": retry_count,
+        "rejectedAnswers": rejected,
+        "confirmed": False,
+    }
+    if previous:
+        note["id"] = previous.get("id") or note["id"]
+        if previous.get("createdAt"):
+            note["createdAt"] = previous.get("createdAt")
+    return note
+
+
+def _retry_prediction(
+    loaded: EngineConfig,
+    cleaned: dict,
+    store: dict,
+    retry_id: str,
+    secret_values: list[str],
+    progress: _LearnProgress,
+) -> dict:
+    note = next((item for item in list_notes(store) if item.get("id") == retry_id), None)
+    if note is None:
+        raise AskError("No note matched that id.", "missing_note", 2)
+    retry_count = int(note.get("retryCount") or 0)
+    if retry_count > MAX_RETRIES:
+        note["status"] = "unknown"
+        note["unknown"] = True
+        note["reason"] = REASON_RETRY_BOUND
+        upsert_note(store, note)
+        return note
+    item = {
+        "name": note.get("name") or "",
+        "question": note.get("question") or "",
+        "kind": note.get("kind") or "does",
+        "citations": list(note.get("citations") or []),
+    }
+    progress.begin(f"Retry {retry_count} of {MAX_RETRIES}: {item['name']}")
+    checked = _learn_checked_with_followup(
+        loaded,
+        cleaned,
+        str(item["name"]),
+        str(item["question"]),
+        secret_values,
+        rejected=_rejected_answers(note),
+    )
+    progress.finish_unit()
+    updated = _prediction_note(cleaned, item, checked, secret_values, previous=note)
+    if not str(updated.get("claim") or "").strip():
+        if retry_count >= MAX_RETRIES:
+            updated["status"] = "unknown"
+            updated["reason"] = updated.get("reason") or REASON_RETRY_BOUND
+        else:
+            updated["status"] = "unknown"
+    upsert_note(store, updated)
+    return updated
 
 
 def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
     loaded = _load(config)
     _require_local(loaded)
     pack = request["pack"]
-    chunk_count = len(pack_brief_chunks(pack))
-    question_total = _learn_question_count(pack)
+    retry_id = str(request.get("retryId") or "").strip()
+    chunk_count = 0 if retry_id else len(pack_brief_chunks(pack))
+    question_total = 1 if retry_id else _learn_question_count(pack)
     progress = _LearnProgress(chunk_count + question_total)
-    cleaned, brief, secret_values = _sanitize_pack(loaded, pack, progress)
+    if retry_id:
+        cleaned, extra = redact_pack(pack)
+        secret_values = extra
+        brief = pack_brief(cleaned)
+    else:
+        cleaned, brief, secret_values = _sanitize_pack(loaded, pack, progress)
     store = load_store(cleaned["projectKey"])
     store["project"] = cleaned["project"]
-    mark_stale(store, cleaned["revision"])
+    if not retry_id:
+        mark_stale(store, cleaned["revision"])
     store["evidenceRevision"] = cleaned["revision"]
 
     asked = 0
@@ -793,52 +996,45 @@ def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
     if cleaned.get("partial"):
         unknowns.append("The current scan is partial.")
 
-    for item in planned:
-        name = str(item.get("name") or "")
-        question = str(item.get("question") or "")
-        citations = item.get("citations") or []
-        asked += 1
-        progress.begin(f"Question {asked} of {question_total}: {name}")
-        if _skip_learned_question(store, cleaned["projectKey"], name, question, cleaned["revision"]):
-            progress.finish_unit()
-            covered.append(name)
-            continue
-        checked = _learn_checked_with_followup(loaded, cleaned, name, question, secret_values)
-        progress.finish_unit()
-        note = {
-            "id": note_id(cleaned["projectKey"], name, question, cleaned["revision"]),
-            "name": name,
-            "kind": str(item.get("kind") or _kind_for_question(question)),
-            "question": question,
-            "claim": checked["claim"],
-            "citations": checked["citations"] or (citations if checked["keep"] else []),
-            "citedLines": list(checked.get("citedLines") or []),
-            "hypothesis": checked["hypothesis"],
-            "unknown": checked["unknown"],
-            "status": "accepted" if checked["keep"] else "unknown",
-            "reason": checked.get("reason") or "",
-            "evidenceRevision": cleaned["revision"],
-            "pinned": False,
-            "stale": False,
-        }
-        if (
-            checked["keep"]
-            and citations_in_pack(note["citations"], cleaned)
-            and citations_supported_by_shown_lines(note["claim"], note["citations"], cleaned)
-        ):
-            note["citedLines"] = _redacted_cited_lines(
-                cited_line_records(cleaned, note["citations"]), secret_values
+    if retry_id:
+        asked = 1
+        _retry_prediction(loaded, cleaned, store, retry_id, secret_values, progress)
+    else:
+        for item in planned:
+            name = str(item.get("name") or "")
+            question = str(item.get("question") or "")
+            asked += 1
+            progress.begin(f"Question {asked} of {question_total}: {name}")
+            skipped = _skip_learned_question(store, cleaned["projectKey"], name, question, cleaned["revision"])
+            if skipped:
+                progress.finish_unit()
+                covered.append(name)
+                continue
+            previous = None
+            wanted_id = note_id(cleaned["projectKey"], name, question, cleaned["revision"])
+            for existing in list_notes(store):
+                if existing.get("id") == wanted_id or (
+                    existing.get("name") == name
+                    and existing.get("question") == question
+                    and existing.get("evidenceRevision") == cleaned["revision"]
+                ):
+                    previous = existing
+                    break
+            checked = _learn_checked_with_followup(
+                loaded,
+                cleaned,
+                name,
+                question,
+                secret_values,
+                rejected=_rejected_answers(previous),
             )
+            progress.finish_unit()
+            note = _prediction_note(cleaned, item, checked, secret_values, previous=previous)
             upsert_note(store, note)
-            covered.append(name)
-        else:
-            unknowns.append(f"{name}: {question}")
-            note["claim"] = ""
-            note["citations"] = []
-            note["citedLines"] = []
-            note["status"] = "unknown"
-            note["reason"] = checked.get("reason") or note.get("reason") or REASON_SUPPORT
-            upsert_note(store, note)
+            if note.get("status") == "proposed":
+                covered.append(name)
+            else:
+                unknowns.append(f"{name}: {question}")
 
     store["unknowns"] = list(dict.fromkeys(unknowns))[:80]
     store["notYetAsked"] = list(dict.fromkeys(not_yet))[:80]
@@ -859,6 +1055,11 @@ def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
         for note in list_notes(store)
         if note.get("status") == "accepted" and note.get("evidenceRevision") == cleaned["revision"]
     ]
+    proposed = [
+        note
+        for note in list_notes(store)
+        if note.get("status") == "proposed" and note.get("evidenceRevision") == cleaned["revision"]
+    ]
     document = {
         "schema": LEARN_RESULT_SCHEMA,
         "ok": True,
@@ -875,10 +1076,12 @@ def run_learn(request: dict, config: EngineConfig | None = None) -> dict:
         "unknowns": store["unknowns"],
         "notYetAsked": store["notYetAsked"],
         "notes": len(accepted),
+        "proposed": len(proposed),
         "storePath": str(path),
         "hardware": _hardware(loaded),
         "result": (
-            f"Learned {len(accepted)} cited notes for {cleaned['project']}. "
+            f"Showed {len(proposed)} predictions for {cleaned['project']}. "
+            f"{len(accepted)} cited notes are confirmed. "
             f"{len(store['unknowns'])} items stayed unknown."
         ),
     }
@@ -927,6 +1130,8 @@ def _notes_for_kind(notes: list[dict], kind: str) -> list[dict]:
             current.append(note)
             continue
         if note.get("status") == "accepted" and note.get("kind") in wanted:
+            current.append(note)
+        elif note.get("confirmed") and note.get("kind") in wanted:
             current.append(note)
     current.sort(key=lambda item: 0 if _correction_text(item) else 1)
     return current
@@ -1016,7 +1221,9 @@ def run_learn_ask(request: dict, config: EngineConfig | None = None) -> dict:
     supported_notes = [
         note
         for note in usable
-        if not _correction_text(note) and _note_supported(note, pack, secret_values_early)
+        if not _correction_text(note)
+        and note.get("status") == "accepted"
+        and (note.get("confirmed") or _note_supported(note, pack, secret_values_early))
     ]
     chosen_notes = corrections or supported_notes
 
@@ -1055,7 +1262,7 @@ def run_learn_ask(request: dict, config: EngineConfig | None = None) -> dict:
         if pack.get("entities") or pack.get("links") or related:
             proposed = _student_note(loaded, pack, name, question, secrets)
             checked = _teacher_check(loaded, pack, name, question, proposed, secrets)
-            if checked["keep"]:
+            if str(checked.get("claim") or "").strip():
                 note = {
                     "id": note_id(request["projectKey"], name, question, pack.get("revision") or ""),
                     "name": name,
@@ -1066,10 +1273,11 @@ def run_learn_ask(request: dict, config: EngineConfig | None = None) -> dict:
                     "citedLines": list(checked.get("citedLines") or []),
                     "hypothesis": checked["hypothesis"],
                     "unknown": False,
-                    "status": "accepted",
+                    "status": "proposed",
                     "evidenceRevision": pack.get("revision") or store.get("evidenceRevision") or "",
                     "pinned": False,
                     "stale": False,
+                    "confirmed": False,
                 }
                 upsert_note(store, note)
                 answer = checked["claim"]
@@ -1166,6 +1374,26 @@ def run_notes(request: dict) -> dict:
             text = redact(request["text"], secrets)
             notes = [correct_note(store, request["id"], text)]
             save_store(store, secrets)
+        elif request["action"] == "confirm":
+            if not request["id"]:
+                raise AskError("Confirm needs a note id.", "invalid_learn", 2)
+            notes = [confirm_note(store, request["id"])]
+            save_store(store)
+        elif request["action"] == "reject":
+            if not request["id"]:
+                raise AskError("Reject needs a note id.", "invalid_learn", 2)
+            rejected = reject_note(store, request["id"])
+            if request.get("text"):
+                secrets = find_secret_values(request["text"])
+                text = redact(request["text"], secrets)
+                rejected = correct_note(store, request["id"], text)
+            else:
+                secrets = []
+            if int(rejected.get("retryCount") or 0) > MAX_RETRIES and not rejected.get("correction"):
+                rejected["status"] = "unknown"
+                rejected["reason"] = REASON_RETRY_BOUND
+            save_store(store, secrets)
+            notes = [rejected]
         else:
             if not request["id"]:
                 raise AskError("Delete needs a note id.", "invalid_learn", 2)
