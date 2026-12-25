@@ -18,6 +18,7 @@ from engine.learn import (
     REASON_CITATIONS,
     REASON_STUDENT_JSON,
     REASON_STUDENT_UNKNOWN,
+    REASON_SUPPORT,
     REASON_TEACHER_JSON,
     REASON_TEACHER_KEEP,
     STUDENT_SYSTEM,
@@ -82,16 +83,18 @@ def chat_router(payload: dict) -> str:
     user = messages[1]["content"] if len(messages) > 1 else ""
     if "local student" in system:
         citation = {"path": "src/Supplier.cs", "line": 12}
-        if "Order.cs" in user:
+        claim = "public sealed class Supplier"
+        if "What does Supplier declare?" in user:
+            claim = "sealed class Supplier"
+        if "Name: Order" in user or ("Order.cs" in user and "Name: Supplier" not in user):
             citation = {"path": "src/Order.cs", "line": 8}
-        name = "Supplier"
+            claim = "public sealed class Order"
         if "Name: Supplier -> Order" in user:
-            name = "Supplier -> Order"
-        elif "Name: Order" in user:
-            name = "Order"
+            citation = {"path": "src/Supplier.cs", "line": 12}
+            claim = "public sealed class Supplier"
         return json.dumps(
             {
-                "claim": f"{name} is cited in the synthetic pack.",
+                "claim": claim,
                 "citations": [citation],
                 "hypothesis": False,
                 "unknown": False,
@@ -99,17 +102,21 @@ def chat_router(payload: dict) -> str:
         )
     if "local teacher" in system:
         citation = {"path": "src/Supplier.cs", "line": 12}
-        if "src/Order.cs" in user and "Supplier -> Order" in user:
-            citation = {"path": "src/Supplier.cs", "line": 12}
+        claim = "public sealed class Supplier"
+        if "What does Supplier declare?" in user:
+            claim = "sealed class Supplier"
+        if "Name: Order" in user:
+            citation = {"path": "src/Order.cs", "line": 8}
+            claim = "public sealed class Order"
         keep = "src/Supplier.cs" in user or "src/Order.cs" in user
         return json.dumps(
             {
                 "keep": keep,
-                "claim": "Cited synthetic claim.",
+                "claim": claim if keep else "",
                 "citations": [citation] if keep else [],
                 "hypothesis": False,
                 "unknown": not keep,
-                "reason": "citation in pack" if keep else "uncited",
+                "reason": "cited line" if keep else "uncited",
             }
         )
     if "answering one project question" in system:
@@ -165,7 +172,7 @@ class EngineCliTests(unittest.TestCase):
     def test_version(self):
         result = run_engine(["--version"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "Engine 0.3.7")
+        self.assertEqual(result.stdout.strip(), "Engine 0.3.8")
 
     def test_runtime_identity(self):
         result = run_engine(["--runtime-identity"])
@@ -173,7 +180,7 @@ class EngineCliTests(unittest.TestCase):
         document = json.loads(result.stdout)
         self.assertEqual(document["schema"], "engine.identity.v1")
         self.assertEqual(document["tool"], "engine")
-        self.assertEqual(document["version"], "0.3.7")
+        self.assertEqual(document["version"], "0.3.8")
         self.assertEqual(document["product"], "Engine")
 
 
@@ -488,6 +495,13 @@ def sample_pack(secret: str | None = None) -> dict:
                 "citations": [{"path": "docs/Purchasing.md", "line": 9, "revision": "REV1"}],
             }
         ],
+        "citedLines": [
+            {"path": "src/Supplier.cs", "line": 12, "text": "public sealed class Supplier"},
+            {"path": "src/Order.cs", "line": 8, "text": "public sealed class Order"},
+            {"path": "docs/Purchasing.md", "line": 3, "text": "Purchasing records suppliers"},
+            {"path": "docs/Purchasing.md", "line": 4, "text": "SupplierListed is a purchasing event"},
+            {"path": "docs/Purchasing.md", "line": 9, "text": "Show supplier history"},
+        ],
     }
 
 
@@ -553,6 +567,10 @@ class EngineLearnTests(unittest.TestCase):
         self.assertIn("Supplier -> Order", names)
         cited = [note for note in stored["notes"] if note.get("status") == "accepted"]
         self.assertTrue(all(note.get("citations") for note in cited))
+        self.assertTrue(all(note.get("citedLines") for note in cited))
+        self.assertTrue(
+            any("public sealed class Supplier" in json.dumps(note.get("citedLines")) for note in cited)
+        )
         self.assertEqual(self.api.requests, [])
         self.assertIn("models", document["hardware"])
 
@@ -608,6 +626,8 @@ class EngineLearnTests(unittest.TestCase):
             self.assertFalse(document["verified"])
             self.assertTrue(document["citations"] or document["unknowns"] or document["result"])
             self.assertNotIn(PLANTED_SECRET, json.dumps(document))
+            if document.get("reused") and document.get("citations"):
+                self.assertTrue(document.get("citedLines"))
         missing, unknown = self.ask_about("What does MissingThing do?", name="MissingThing")
         self.assertEqual(missing.returncode, 0, missing.stdout + missing.stderr)
         self.assertTrue(unknown["unknowns"] or "unknown" in unknown["result"].lower())
@@ -1246,7 +1266,7 @@ class EngineLearnTests(unittest.TestCase):
             if "local student" in system:
                 return json.dumps(
                     {
-                        "claim": "Supplier is cited.",
+                        "claim": "public sealed class Supplier",
                         "citations": [cite],
                         "hypothesis": False,
                         "unknown": True,
@@ -1256,7 +1276,7 @@ class EngineLearnTests(unittest.TestCase):
                 return json.dumps(
                     {
                         "keep": False,
-                        "claim": "Supplier is cited.",
+                        "claim": "public sealed class Supplier",
                         "citations": [cite],
                         "hypothesis": False,
                         "unknown": True,
@@ -1274,7 +1294,7 @@ class EngineLearnTests(unittest.TestCase):
             if "local student" in system:
                 return json.dumps(
                     {
-                        "claim": "Supplier is cited.",
+                        "claim": "public sealed class Supplier",
                         "citations": [cite],
                         "hypothesis": False,
                         "unknown": False,
@@ -1284,7 +1304,7 @@ class EngineLearnTests(unittest.TestCase):
                 return json.dumps(
                     {
                         "keep": False,
-                        "claim": "Supplier is cited.",
+                        "claim": "public sealed class Supplier",
                         "citations": [cite],
                         "hypothesis": False,
                         "unknown": False,
@@ -1302,12 +1322,14 @@ class EngineLearnTests(unittest.TestCase):
             system = (payload.get("messages") or [{}])[0].get("content") or ""
             user = (payload.get("messages") or [{}, {}])[1].get("content") or ""
             citation = {"path": "src/Supplier.cs", "line": "12"}
+            claim = "public sealed class Supplier"
             if user.startswith("Name: Order\n"):
                 citation = {"path": "src/Order.cs", "line": "8"}
+                claim = "public sealed class Order"
             if "local student" in system:
                 return json.dumps(
                     {
-                        "claim": "Cited with a digit-string line.",
+                        "claim": claim,
                         "citations": [citation],
                         "hypothesis": False,
                         "unknown": False,
@@ -1317,7 +1339,7 @@ class EngineLearnTests(unittest.TestCase):
                 return json.dumps(
                     {
                         "keep": True,
-                        "claim": "Cited with a digit-string line.",
+                        "claim": claim,
                         "citations": [citation],
                         "hypothesis": False,
                         "unknown": False,
@@ -1344,25 +1366,25 @@ class EngineLearnTests(unittest.TestCase):
             system = (payload.get("messages") or [{}])[0].get("content") or ""
             user = (payload.get("messages") or [{}, {}])[1].get("content") or ""
             citation = cite
+            claim = "public sealed class Supplier"
             if user.startswith("Name: Order\n"):
                 citation = {"path": "src/Order.cs", "line": 8}
+                claim = "public sealed class Order"
             if "local student" in system:
                 return json.dumps(
                     {
-                        "claim": "Supplier is cited in the synthetic pack.",
+                        "claim": claim,
                         "citations": [citation],
                         "hypothesis": False,
                         "unknown": True,
                     }
                 )
             if "local teacher" in system:
-                teacher_cite = {"path": "src/Supplier.cs", "line": 12}
-                if "Supplier -> Order" in user:
-                    teacher_cite = {"path": "src/Supplier.cs", "line": 12}
+                teacher_cite = citation
                 return json.dumps(
                     {
                         "keep": True,
-                        "claim": "Cited synthetic claim.",
+                        "claim": claim,
                         "citations": [teacher_cite],
                         "hypothesis": False,
                         "unknown": False,
@@ -1429,7 +1451,7 @@ class EngineLearnTests(unittest.TestCase):
             if "local student" in system:
                 return json.dumps(
                     {
-                        "claim": "Supplier declares a cited purchasing type in this shop.",
+                        "claim": "public sealed class Supplier",
                         "citations": [cite],
                         "hypothesis": False,
                         "unknown": False,
@@ -1439,7 +1461,7 @@ class EngineLearnTests(unittest.TestCase):
                 return json.dumps(
                     {
                         "keep": "true",
-                        "claim": "Supplier declares a cited purchasing type in this shop.",
+                        "claim": "public sealed class Supplier",
                         "citations": [cite],
                         "hypothesis": False,
                         "unknown": False,
@@ -1495,7 +1517,7 @@ class EngineLearnTests(unittest.TestCase):
                 if "Follow-up: yes" in user and "public sealed class Supplier" in user:
                     return json.dumps(
                         {
-                            "claim": "Supplier is a sealed purchasing type declared on the cited line.",
+                            "claim": "public sealed class Supplier",
                             "citations": [cite],
                             "hypothesis": False,
                             "unknown": False,
@@ -1509,7 +1531,7 @@ class EngineLearnTests(unittest.TestCase):
                     return json.dumps(
                         {
                             "keep": True,
-                            "claim": "Supplier is a sealed purchasing type declared on the cited line.",
+                            "claim": "public sealed class Supplier",
                             "citations": [cite],
                             "hypothesis": False,
                             "unknown": False,
@@ -1552,9 +1574,95 @@ class EngineLearnTests(unittest.TestCase):
                 first_passes.append(user)
         self.assertTrue(first_passes)
         self.assertTrue(followups)
-        self.assertTrue(all("public sealed class Supplier" not in item for item in first_passes))
+        self.assertTrue(any("public sealed class Supplier" in item for item in first_passes))
         self.assertTrue(any("public sealed class Supplier" in item for item in followups))
+        self.assertTrue(all(PLANTED_SECRET not in item for item in first_passes))
         self.assertTrue(all(PLANTED_SECRET not in item for item in followups))
+
+    def test_first_pass_shows_redacted_cited_line(self):
+        pack = sample_pack()
+        pack["citedLines"][0]["text"] = f"public sealed class Supplier {{ api_key={PLANTED_SECRET}; }}"
+        result, document = self.learn(pack)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(document["ok"])
+        first_passes = []
+        for payload in self._chat_payloads():
+            messages = payload.get("messages") or []
+            system = messages[0]["content"] if messages else ""
+            user = messages[1]["content"] if len(messages) > 1 else ""
+            if "local student" not in system and "local teacher" not in system:
+                continue
+            if "Follow-up: yes" in user:
+                continue
+            first_passes.append(user)
+        self.assertTrue(first_passes)
+        self.assertTrue(any("public sealed class Supplier" in item for item in first_passes))
+        self.assertTrue(all(PLANTED_SECRET not in item for item in first_passes))
+        stored = json.loads(self.store_text())
+        accepted = [note for note in stored["notes"] if note.get("status") == "accepted"]
+        self.assertTrue(accepted)
+        self.assertTrue(all(note.get("citedLines") for note in accepted))
+        self.assertNotIn(PLANTED_SECRET, self.store_text())
+
+    def test_present_citation_without_line_support_is_refused(self):
+        cite = {"path": "src/Supplier.cs", "line": 12}
+
+        def unsupported_router(payload: dict) -> str:
+            system = (payload.get("messages") or [{}])[0].get("content") or ""
+            if "local student" in system:
+                return json.dumps(
+                    {
+                        "claim": "Supplier records purchasing contacts for this shop.",
+                        "citations": [cite],
+                        "hypothesis": False,
+                        "unknown": False,
+                    }
+                )
+            if "local teacher" in system:
+                return json.dumps(
+                    {
+                        "keep": True,
+                        "claim": "Supplier records purchasing contacts for this shop.",
+                        "citations": [cite],
+                        "hypothesis": False,
+                        "unknown": False,
+                        "reason": "citation in pack",
+                    }
+                )
+            return chat_router(payload)
+
+        result, document = self._learn_with_chat(unsupported_router)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(document["notes"], 0)
+        unknown = self._unknown_supplier_note()
+        self.assertEqual(unknown["reason"], REASON_SUPPORT)
+        self.assertEqual(unknown["claim"], "")
+        self.assertEqual(unknown["citations"], [])
+        self.assertFalse(unknown.get("citedLines"))
+
+    def test_later_ask_retrieves_needed_cited_slices(self):
+        learned, document = self.learn(sample_pack())
+        self.assertEqual(learned.returncode, 0, learned.stdout + learned.stderr)
+        self.assertGreaterEqual(document["notes"], 2)
+        stored = json.loads(self.store_text())
+        accepted = [
+            note
+            for note in stored["notes"]
+            if note.get("status") == "accepted" and "Supplier" in str(note.get("name") or "")
+        ]
+        self.assertGreaterEqual(len(accepted), 2)
+        result, asked = self.ask_about("What does Supplier do?")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(asked["ok"])
+        self.assertTrue(asked["reused"])
+        self.assertTrue(asked.get("citedLines"))
+        self.assertTrue(any("public sealed class Supplier" in str(item.get("text") or "") for item in asked["citedLines"]))
+        claims = [str(note.get("claim") or "") for note in accepted if note.get("claim")]
+        self.assertIn("public sealed class Supplier", claims)
+        self.assertIn("sealed class Supplier", claims)
+        self.assertIn("public sealed class Supplier", asked["result"])
+        self.assertIn("sealed class Supplier", asked["result"])
+        self.assertGreaterEqual(len(asked.get("citations") or []), 1)
 
     def test_upsert_does_not_replace_accepted_cited_note_with_unknown(self):
         from unittest.mock import patch
