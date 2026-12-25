@@ -84,7 +84,7 @@ def chat_router(payload: dict) -> str:
     if "local student" in system:
         citation = {"path": "src/Supplier.cs", "line": 12}
         claim = "public sealed class Supplier"
-        if "What does Supplier declare?" in user:
+        if "What does the shown declaration list for Supplier?" in user or "What does Supplier declare?" in user:
             claim = "sealed class Supplier"
         if "Name: Order" in user or ("Order.cs" in user and "Name: Supplier" not in user):
             citation = {"path": "src/Order.cs", "line": 8}
@@ -103,7 +103,7 @@ def chat_router(payload: dict) -> str:
     if "local teacher" in system:
         citation = {"path": "src/Supplier.cs", "line": 12}
         claim = "public sealed class Supplier"
-        if "What does Supplier declare?" in user:
+        if "What does the shown declaration list for Supplier?" in user or "What does Supplier declare?" in user:
             claim = "sealed class Supplier"
         if "Name: Order" in user:
             citation = {"path": "src/Order.cs", "line": 8}
@@ -172,7 +172,7 @@ class EngineCliTests(unittest.TestCase):
     def test_version(self):
         result = run_engine(["--version"])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "Engine 0.3.8")
+        self.assertEqual(result.stdout.strip(), "Engine 0.3.9")
 
     def test_runtime_identity(self):
         result = run_engine(["--runtime-identity"])
@@ -180,7 +180,7 @@ class EngineCliTests(unittest.TestCase):
         document = json.loads(result.stdout)
         self.assertEqual(document["schema"], "engine.identity.v1")
         self.assertEqual(document["tool"], "engine")
-        self.assertEqual(document["version"], "0.3.8")
+        self.assertEqual(document["version"], "0.3.9")
         self.assertEqual(document["product"], "Engine")
 
 
@@ -554,19 +554,24 @@ class EngineLearnTests(unittest.TestCase):
         path = Path(self.temp.name) / "learning" / "synthetic-shop" / "store.json"
         return path.read_text(encoding="utf-8") if path.is_file() else ""
 
+    def _clear_store(self) -> None:
+        path = Path(self.temp.name) / "learning" / "synthetic-shop" / "store.json"
+        if path.is_file():
+            path.unlink()
+
     def test_reviewed_pack_writes_cited_entity_and_link_notes(self):
         result, document = self.learn(sample_pack())
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(document["ok"])
         self.assertFalse(document["verified"])
         self.assertEqual(document["route"], "local")
-        self.assertGreaterEqual(document["notes"], 2)
+        self.assertGreaterEqual(document["proposed"], 2)
         stored = json.loads(self.store_text())
-        names = {note["name"] for note in stored["notes"] if note.get("status") == "accepted"}
+        names = {note["name"] for note in stored["notes"] if note.get("status") == "proposed"}
         self.assertIn("Supplier", names)
         self.assertIn("Supplier -> Order", names)
-        cited = [note for note in stored["notes"] if note.get("status") == "accepted"]
-        self.assertTrue(all(note.get("citations") for note in cited))
+        cited = [note for note in stored["notes"] if note.get("status") == "proposed"]
+        self.assertTrue(all(note.get("claim") for note in cited))
         self.assertTrue(all(note.get("citedLines") for note in cited))
         self.assertTrue(
             any("public sealed class Supplier" in json.dumps(note.get("citedLines")) for note in cited)
@@ -704,6 +709,16 @@ class EngineLearnTests(unittest.TestCase):
         ]
         self.assertTrue(unknown, stored)
         return unknown[0]
+
+    def _shown_supplier_note(self) -> dict:
+        stored = json.loads(self.store_text())
+        shown = [
+            note
+            for note in stored["notes"]
+            if note.get("name") == "Supplier" and str(note.get("claim") or "").strip()
+        ]
+        self.assertTrue(shown, stored)
+        return shown[0]
 
     def _correct_note(self, note_id: str, text: str) -> dict:
         corrected = run_engine(
@@ -848,7 +863,7 @@ class EngineLearnTests(unittest.TestCase):
 
     def test_learn_continues_after_token_repeat_limit_on_one_question(self):
         repeat_error = {"error": "prediction aborted, token repeat limit reached"}
-        first_entity_question = "What is Supplier?"
+        first_entity_question = "What does the shown declaration list for Supplier?"
 
         def should_soft_fail(payload: dict) -> bool:
             messages = payload.get("messages") or []
@@ -885,8 +900,8 @@ class EngineLearnTests(unittest.TestCase):
         ]
         self.assertEqual(len(failed_notes), 1)
         self.assertEqual(failed_notes[0]["status"], "unknown")
-        accepted = [note for note in stored["notes"] if note.get("status") == "accepted"]
-        self.assertTrue(accepted)
+        proposed = [note for note in stored["notes"] if note.get("status") == "proposed"]
+        self.assertTrue(proposed)
         student_attempts = 0
         for item in self.ollama.requests:
             if item["path"] != "/api/chat":
@@ -917,7 +932,7 @@ class EngineLearnTests(unittest.TestCase):
         return (
             "local student" in system
             and user.startswith("Name: Supplier\n")
-            and "Question: What is Supplier?" in user
+            and "Question: What does the shown declaration list for Supplier?" in user
         )
 
     def _assert_one_question_unknown_and_learn_continued(self, document: dict) -> None:
@@ -926,15 +941,14 @@ class EngineLearnTests(unittest.TestCase):
         failed_notes = [
             note
             for note in stored["notes"]
-            if note.get("name") == "Supplier" and note.get("question") == "What is Supplier?"
+            if note.get("name") == "Supplier" and note.get("question") == "What does the shown declaration list for Supplier?"
         ]
         self.assertEqual(len(failed_notes), 1)
         self.assertEqual(failed_notes[0]["status"], "unknown")
         self.assertEqual(failed_notes[0]["reason"], REASON_CHAT_FAILED)
         self.assertEqual(failed_notes[0]["claim"], "")
-        self.assertEqual(failed_notes[0]["citations"], [])
-        accepted = [note for note in stored["notes"] if note.get("status") == "accepted"]
-        self.assertTrue(accepted)
+        proposed = [note for note in stored["notes"] if note.get("status") == "proposed"]
+        self.assertTrue(proposed)
         self.assertTrue(self.store_text())
 
     def _count_question_attempts(self, should_fail) -> int:
@@ -1211,6 +1225,44 @@ class EngineLearnTests(unittest.TestCase):
         stored = json.loads(self.store_text())
         return [note for note in stored["notes"] if note.get("name") == "Supplier"]
 
+    def _notes_action(self, action: str, note_id: str, text: str = "") -> dict:
+        result = run_engine(
+            ["notes"],
+            stdin=json.dumps(
+                {
+                    "schema": "engine.notes.v1",
+                    "caller": "adapt",
+                    "projectKey": "synthetic-shop",
+                    "action": action,
+                    "id": note_id,
+                    "text": text,
+                }
+            ),
+            env=self.env,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def _confirm_proposed(self) -> None:
+        stored = json.loads(self.store_text())
+        for note in stored["notes"]:
+            if note.get("status") == "proposed" and note.get("claim"):
+                self._notes_action("confirm", note["id"])
+
+    def _retry(self, note_id: str, pack: dict | None = None):
+        body = json.dumps(
+            {
+                "schema": "engine.learn.v1",
+                "caller": "adapt",
+                "reviewed": True,
+                "allowApi": False,
+                "retryId": note_id,
+                "pack": pack or sample_pack(),
+            }
+        )
+        result = run_engine(["learn"], stdin=body, env=self.env)
+        return result, json.loads(result.stdout)
+
     def test_unknown_learn_notes_keep_reject_reasons(self):
         cite = {"path": "src/Supplier.cs", "line": 12}
 
@@ -1239,7 +1291,7 @@ class EngineLearnTests(unittest.TestCase):
         unknown = self._unknown_supplier_note()
         self.assertEqual(unknown["reason"], REASON_CITATIONS)
         self.assertEqual(unknown["claim"], "")
-        self.assertEqual(unknown["citations"], [])
+        self.assertTrue(unknown.get("citedLines") or unknown.get("citations") is not None)
 
         def student_json_router(payload: dict) -> str:
             system = (payload.get("messages") or [{}])[0].get("content") or ""
@@ -1247,9 +1299,12 @@ class EngineLearnTests(unittest.TestCase):
                 return "not json"
             return chat_router(payload)
 
+        self._clear_store()
         result, document = self._learn_with_chat(student_json_router)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self._unknown_supplier_note()["reason"], REASON_STUDENT_JSON)
+        shown = self._shown_supplier_note()
+        self.assertEqual(shown["reason"], REASON_STUDENT_JSON)
+        self.assertTrue(shown.get("claim"))
 
         def teacher_json_router(payload: dict) -> str:
             system = (payload.get("messages") or [{}])[0].get("content") or ""
@@ -1257,9 +1312,12 @@ class EngineLearnTests(unittest.TestCase):
                 return "not json"
             return chat_router(payload)
 
+        self._clear_store()
         result, document = self._learn_with_chat(teacher_json_router)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self._unknown_supplier_note()["reason"], REASON_TEACHER_JSON)
+        shown = self._shown_supplier_note()
+        self.assertEqual(shown["reason"], REASON_TEACHER_JSON)
+        self.assertTrue(shown.get("claim"))
 
         def student_unknown_router(payload: dict) -> str:
             system = (payload.get("messages") or [{}])[0].get("content") or ""
@@ -1285,9 +1343,12 @@ class EngineLearnTests(unittest.TestCase):
                 )
             return chat_router(payload)
 
+        self._clear_store()
         result, document = self._learn_with_chat(student_unknown_router)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self._unknown_supplier_note()["reason"], REASON_STUDENT_UNKNOWN)
+        shown = self._shown_supplier_note()
+        self.assertEqual(shown["claim"], "public sealed class Supplier")
+        self.assertEqual(shown["reason"], REASON_TEACHER_KEEP)
 
         def teacher_keep_router(payload: dict) -> str:
             system = (payload.get("messages") or [{}])[0].get("content") or ""
@@ -1313,9 +1374,12 @@ class EngineLearnTests(unittest.TestCase):
                 )
             return chat_router(payload)
 
+        self._clear_store()
         result, document = self._learn_with_chat(teacher_keep_router)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self._unknown_supplier_note()["reason"], REASON_TEACHER_KEEP)
+        shown = self._shown_supplier_note()
+        self.assertEqual(shown["claim"], "public sealed class Supplier")
+        self.assertEqual(shown["reason"], REASON_TEACHER_KEEP)
 
     def test_digit_string_citation_lines_are_stored_as_integers(self):
         def string_line_router(payload: dict) -> str:
@@ -1350,8 +1414,8 @@ class EngineLearnTests(unittest.TestCase):
 
         result, document = self._learn_with_chat(string_line_router)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertGreaterEqual(document["notes"], 1)
-        kept = [note for note in self._supplier_notes() if note.get("status") == "accepted"]
+        self.assertGreaterEqual(document["proposed"], 1)
+        kept = [note for note in self._supplier_notes() if note.get("status") == "proposed"]
         self.assertTrue(kept)
         for note in kept:
             self.assertTrue(note["citations"])
@@ -1395,8 +1459,8 @@ class EngineLearnTests(unittest.TestCase):
 
         result, document = self._learn_with_chat(student_unknown_teacher_keep)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertGreaterEqual(document["notes"], 1)
-        kept = [note for note in self._supplier_notes() if note.get("status") == "accepted"]
+        self.assertGreaterEqual(document["proposed"], 1)
+        kept = [note for note in self._supplier_notes() if note.get("status") == "proposed"]
         self.assertTrue(kept)
         self.assertTrue(all(note.get("claim") for note in kept))
         self.assertTrue(all(note.get("citations") for note in kept))
@@ -1405,13 +1469,13 @@ class EngineLearnTests(unittest.TestCase):
         planned, _not_yet = build_learn_questions(parse_pack(sample_pack()))
         questions = [item["question"] for item in planned]
         names = {item["name"] for item in planned}
-        self.assertIn("What is Synthetic Shop?", questions)
-        self.assertIn("What is Supplier?", questions)
-        self.assertIn("What does Supplier declare?", questions)
+        self.assertIn("What is the shown name of Synthetic Shop?", questions)
+        self.assertIn("What does the shown declaration list for Supplier?", questions)
         self.assertIn("How does Supplier link to Order?", questions)
         self.assertIn("What cited gap is visible for Order?", questions)
         self.assertIn("Supplier", names)
         self.assertIn("Supplier -> Order", names)
+        self.assertNotIn("What is Supplier?", questions)
         self.assertNotIn("What is this entity, area, or feature?", questions)
         self.assertNotIn("What future does the project already name for it?", questions)
 
@@ -1426,12 +1490,13 @@ class EngineLearnTests(unittest.TestCase):
         self.assertEqual(parsed["citedLines"][0]["text"], "public sealed class Supplier")
         self.assertIn("HTTP controllers: Authentication", pack_brief(parsed))
         planned, _not_yet = build_learn_questions(parsed)
-        self.assertIn("What can a person already do in Synthetic Shop?", [item["question"] for item in planned])
+        self.assertIn("What HTTP controllers or entry files are shown for Synthetic Shop?", [item["question"] for item in planned])
 
     def test_second_learn_skips_kept_cited_notes(self):
         first, document = self.learn(sample_pack())
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        self.assertGreaterEqual(document["notes"], 1)
+        self.assertGreaterEqual(document["proposed"], 1)
+        self._confirm_proposed()
         before = len(self._chat_payloads())
         later, later_document = self.learn(sample_pack())
         self.assertEqual(later.returncode, 0, later.stdout + later.stderr)
@@ -1472,12 +1537,15 @@ class EngineLearnTests(unittest.TestCase):
 
         result, document = self._learn_with_chat(string_keep_router)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(document["notes"], 0)
-        self.assertEqual(self._unknown_supplier_note()["reason"], REASON_TEACHER_KEEP)
+        shown = [note for note in self._supplier_notes() if note.get("claim")]
+        self.assertTrue(shown)
+        self.assertEqual(shown[0]["reason"], REASON_TEACHER_KEEP)
+        self.assertEqual(shown[0]["status"], "proposed")
 
     def test_later_unknown_does_not_overwrite_accepted_cited_note(self):
         first, document = self.learn(sample_pack())
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self._confirm_proposed()
         stored = json.loads(self.store_text())
         accepted = [
             note
@@ -1555,8 +1623,8 @@ class EngineLearnTests(unittest.TestCase):
         write_config(self.config_path, self.ollama.url, self.api.url + "/v1/chat")
         result, document = self.learn(pack)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertGreaterEqual(document["notes"], 1)
-        kept = [note for note in self._supplier_notes() if note.get("status") == "accepted"]
+        self.assertGreaterEqual(document["proposed"], 1)
+        kept = [note for note in self._supplier_notes() if note.get("status") == "proposed"]
         self.assertTrue(kept)
         self.assertNotIn(PLANTED_SECRET, json.dumps(document))
         self.assertNotIn(PLANTED_SECRET, self.store_text())
@@ -1599,9 +1667,10 @@ class EngineLearnTests(unittest.TestCase):
         self.assertTrue(any("public sealed class Supplier" in item for item in first_passes))
         self.assertTrue(all(PLANTED_SECRET not in item for item in first_passes))
         stored = json.loads(self.store_text())
-        accepted = [note for note in stored["notes"] if note.get("status") == "accepted"]
-        self.assertTrue(accepted)
-        self.assertTrue(all(note.get("citedLines") for note in accepted))
+        proposed = [note for note in stored["notes"] if note.get("status") == "proposed"]
+        self.assertTrue(proposed)
+        self.assertTrue(all(note.get("citedLines") for note in proposed))
+        self.assertTrue(all(note.get("claim") for note in proposed))
         self.assertNotIn(PLANTED_SECRET, self.store_text())
 
     def test_present_citation_without_line_support_is_refused(self):
@@ -1634,16 +1703,18 @@ class EngineLearnTests(unittest.TestCase):
         result, document = self._learn_with_chat(unsupported_router)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(document["notes"], 0)
-        unknown = self._unknown_supplier_note()
-        self.assertEqual(unknown["reason"], REASON_SUPPORT)
-        self.assertEqual(unknown["claim"], "")
-        self.assertEqual(unknown["citations"], [])
-        self.assertFalse(unknown.get("citedLines"))
+        shown = [note for note in self._supplier_notes() if note.get("claim")]
+        self.assertTrue(shown)
+        self.assertEqual(shown[0]["claim"], "Supplier records purchasing contacts for this shop.")
+        self.assertEqual(shown[0]["reason"], REASON_SUPPORT)
+        self.assertTrue(shown[0].get("citedLines"))
+        self.assertEqual(shown[0]["status"], "proposed")
 
     def test_later_ask_retrieves_needed_cited_slices(self):
         learned, document = self.learn(sample_pack())
         self.assertEqual(learned.returncode, 0, learned.stdout + learned.stderr)
-        self.assertGreaterEqual(document["notes"], 2)
+        self.assertGreaterEqual(document["proposed"], 2)
+        self._confirm_proposed()
         stored = json.loads(self.store_text())
         accepted = [
             note
@@ -1696,6 +1767,176 @@ class EngineLearnTests(unittest.TestCase):
         self.assertEqual(kept["status"], "accepted")
         self.assertEqual(kept["claim"], "Supplier is the cited purchasing type.")
         self.assertTrue(kept["citations"])
+
+    def test_declaration_block_is_shown_not_only_the_class_header(self):
+        pack = sample_pack()
+        pack["citedLines"] = [
+            {"path": "src/Supplier.cs", "line": 12, "text": "public sealed class Supplier"},
+            {"path": "src/Supplier.cs", "line": 13, "text": "{"},
+            {"path": "src/Supplier.cs", "line": 14, "text": "public string Id { get; set; }"},
+            {"path": "src/Supplier.cs", "line": 15, "text": "public void UpdateDescription() { }"},
+            {"path": "src/Order.cs", "line": 8, "text": "public sealed class Order"},
+            {"path": "docs/Purchasing.md", "line": 3, "text": "Purchasing records suppliers"},
+            {"path": "docs/Purchasing.md", "line": 4, "text": "SupplierListed is a purchasing event"},
+            {"path": "docs/Purchasing.md", "line": 9, "text": "Show supplier history"},
+        ]
+        planned, _not_yet = build_learn_questions(parse_pack(pack))
+        questions = [item["question"] for item in planned]
+        self.assertIn("Does a cited method on Supplier throw or stay empty?", questions)
+        result, document = self.learn(pack)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(document["ok"])
+        first_passes = []
+        for payload in self._chat_payloads():
+            messages = payload.get("messages") or []
+            system = messages[0]["content"] if messages else ""
+            user = messages[1]["content"] if len(messages) > 1 else ""
+            if "local student" in system and user.startswith("Name: Supplier\n"):
+                first_passes.append(user)
+        self.assertTrue(first_passes)
+        self.assertTrue(any("public string Id { get; set; }" in item for item in first_passes))
+        self.assertTrue(any("UpdateDescription" in item for item in first_passes))
+        stored = json.loads(self.store_text())
+        shown = [note for note in stored["notes"] if note.get("name") == "Supplier" and note.get("claim")]
+        self.assertTrue(shown)
+        block = json.dumps(shown[0].get("citedLines"))
+        self.assertIn("public sealed class Supplier", block)
+        self.assertIn("public string Id { get; set; }", block)
+
+    def test_no_without_correction_stores_rejected_answer_and_retries(self):
+        learned, document = self.learn(sample_pack())
+        self.assertEqual(learned.returncode, 0, learned.stdout + learned.stderr)
+        note = next(item for item in self._supplier_notes() if item.get("claim"))
+        shown = note["claim"]
+        rejected = self._notes_action("reject", note["id"])
+        saved = rejected["notes"][0]
+        self.assertEqual(saved["status"], "rejected")
+        self.assertIn(shown, saved.get("rejectedAnswers") or [])
+        self.assertEqual(saved["question"], note["question"])
+        self.assertTrue(saved.get("citedLines"))
+        self.assertEqual(saved["evidenceRevision"], "REV1")
+        self.assertFalse(saved.get("correction"))
+
+        def different_reading(payload: dict) -> str:
+            system = (payload.get("messages") or [{}])[0].get("content") or ""
+            user = (payload.get("messages") or [{}, {}])[1].get("content") or ""
+            cite = {"path": "src/Supplier.cs", "line": 12}
+            if "local student" in system or "local teacher" in system:
+                claim = "sealed class Supplier"
+                if shown == claim:
+                    claim = "public sealed class Supplier"
+                body = {
+                    "claim": claim,
+                    "citations": [cite],
+                    "hypothesis": False,
+                    "unknown": False,
+                }
+                if "local teacher" in system:
+                    body.update({"keep": True, "reason": "cited line"})
+                self.assertIn("Rejected answers:", user)
+                self.assertIn(shown, user)
+                self.assertIn("public sealed class Supplier", user)
+                return json.dumps(body)
+            return chat_router(payload)
+
+        self.ollama.stop()
+        self.ollama = RecordingServer(ollama_handler([SANITIZER, OVERSEER], different_reading)).start()
+        write_config(self.config_path, self.ollama.url, self.api.url + "/v1/chat")
+        retried, retry_document = self._retry(note["id"])
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertTrue(retry_document["ok"])
+        stored = json.loads(self.store_text())
+        updated = next(item for item in stored["notes"] if item.get("id") == note["id"])
+        self.assertEqual(updated["status"], "proposed")
+        self.assertTrue(updated.get("claim"))
+        self.assertNotEqual(updated["claim"], shown)
+        self.assertIn(shown, updated.get("rejectedAnswers") or [])
+
+    def test_same_rejected_answer_is_not_offered_again(self):
+        learned, _document = self.learn(sample_pack())
+        self.assertEqual(learned.returncode, 0, learned.stdout + learned.stderr)
+        note = next(item for item in self._supplier_notes() if item.get("claim"))
+        shown = note["claim"]
+        self._notes_action("reject", note["id"])
+
+        def repeat_reading(payload: dict) -> str:
+            system = (payload.get("messages") or [{}])[0].get("content") or ""
+            cite = {"path": "src/Supplier.cs", "line": 12}
+            if "local student" in system or "local teacher" in system:
+                body = {
+                    "claim": shown,
+                    "citations": [cite],
+                    "hypothesis": False,
+                    "unknown": False,
+                }
+                if "local teacher" in system:
+                    body.update({"keep": True, "reason": "cited line"})
+                return json.dumps(body)
+            return chat_router(payload)
+
+        self.ollama.stop()
+        self.ollama = RecordingServer(ollama_handler([SANITIZER, OVERSEER], repeat_reading)).start()
+        write_config(self.config_path, self.ollama.url, self.api.url + "/v1/chat")
+        retried, retry_document = self._retry(note["id"])
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertTrue(retry_document["ok"])
+        stored = json.loads(self.store_text())
+        updated = next(item for item in stored["notes"] if item.get("id") == note["id"])
+        self.assertNotEqual(updated.get("claim"), shown)
+        self.assertIn(shown, updated.get("rejectedAnswers") or [])
+
+    def test_retry_bound_leaves_the_question_unknown(self):
+        learned, _document = self.learn(sample_pack())
+        self.assertEqual(learned.returncode, 0, learned.stdout + learned.stderr)
+        note = next(item for item in self._supplier_notes() if item.get("claim"))
+        readings = ["class Supplier", "Supplier", "public class Supplier"]
+        current = note
+        for index, claim in enumerate(readings):
+            shown = current["claim"]
+            self._notes_action("reject", current["id"])
+
+            def next_reading(payload: dict, claim=claim) -> str:
+                system = (payload.get("messages") or [{}])[0].get("content") or ""
+                cite = {"path": "src/Supplier.cs", "line": 12}
+                if "local student" in system or "local teacher" in system:
+                    body = {
+                        "claim": claim,
+                        "citations": [cite],
+                        "hypothesis": False,
+                        "unknown": False,
+                    }
+                    if "local teacher" in system:
+                        body.update({"keep": True, "reason": "cited line"})
+                    return json.dumps(body)
+                return chat_router(payload)
+
+            self.ollama.stop()
+            self.ollama = RecordingServer(ollama_handler([SANITIZER, OVERSEER], next_reading)).start()
+            write_config(self.config_path, self.ollama.url, self.api.url + "/v1/chat")
+            if index < 2:
+                retried, retry_document = self._retry(current["id"])
+                self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+                self.assertTrue(retry_document["ok"])
+                stored = json.loads(self.store_text())
+                current = next(item for item in stored["notes"] if item.get("id") == note["id"])
+                self.assertEqual(current["status"], "proposed")
+                self.assertNotEqual(current.get("claim"), shown)
+            else:
+                stored = json.loads(self.store_text())
+                current = next(item for item in stored["notes"] if item.get("id") == note["id"])
+                self.assertEqual(current["status"], "unknown")
+                self.assertEqual(current["reason"], "retry bound reached")
+                self.assertTrue(current.get("rejectedAnswers"))
+
+    def test_yes_stores_the_shown_answer_as_confirmed(self):
+        learned, _document = self.learn(sample_pack())
+        self.assertEqual(learned.returncode, 0, learned.stdout + learned.stderr)
+        note = next(item for item in self._supplier_notes() if item.get("claim"))
+        confirmed = self._notes_action("confirm", note["id"])
+        saved = confirmed["notes"][0]
+        self.assertEqual(saved["status"], "accepted")
+        self.assertTrue(saved.get("confirmed"))
+        self.assertEqual(saved["claim"], note["claim"])
 
 
 def large_pack() -> dict:

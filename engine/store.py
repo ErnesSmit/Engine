@@ -108,8 +108,16 @@ def bound_notes(store: dict) -> None:
     if len(notes) <= NOTE_LIMIT:
         store["notes"] = notes
         return
-    pinned = [note for note in notes if note.get("pinned") or note.get("correction")]
-    others = [note for note in notes if not (note.get("pinned") or note.get("correction"))]
+    pinned = [
+        note
+        for note in notes
+        if note.get("pinned") or note.get("correction") or note.get("rejectedAnswers")
+    ]
+    others = [
+        note
+        for note in notes
+        if not (note.get("pinned") or note.get("correction") or note.get("rejectedAnswers"))
+    ]
     others.sort(key=lambda item: float(item.get("updatedAt") or item.get("createdAt") or 0))
     keep_others = max(0, NOTE_LIMIT - len(pinned))
     kept = pinned + others[-keep_others:] if keep_others else pinned[:NOTE_LIMIT]
@@ -184,6 +192,37 @@ def correct_note(store: dict, note_id_value: str, text: str) -> dict:
         if isinstance(note, dict) and note.get("id") == note_id_value:
             note["correction"] = text
             note["pinned"] = True
+            note["updatedAt"] = time.time()
+            return note
+    raise StoreError("No note matched that id.", "missing_note")
+
+
+def confirm_note(store: dict, note_id_value: str) -> dict:
+    for note in store.get("notes") or []:
+        if isinstance(note, dict) and note.get("id") == note_id_value:
+            claim = str(note.get("claim") or "").strip()
+            if not claim:
+                raise StoreError("Confirm needs the shown answer.", "invalid_learn")
+            note["status"] = "accepted"
+            note["unknown"] = False
+            note["confirmed"] = True
+            note["updatedAt"] = time.time()
+            return note
+    raise StoreError("No note matched that id.", "missing_note")
+
+
+def reject_note(store: dict, note_id_value: str) -> dict:
+    for note in store.get("notes") or []:
+        if isinstance(note, dict) and note.get("id") == note_id_value:
+            claim = str(note.get("claim") or "").strip()
+            rejected = [str(item).strip() for item in (note.get("rejectedAnswers") or []) if str(item).strip()]
+            if claim and claim not in rejected:
+                rejected.append(claim)
+            note["rejectedAnswers"] = rejected
+            note["retryCount"] = int(note.get("retryCount") or 0) + 1
+            note["status"] = "rejected"
+            note["unknown"] = True
+            note["confirmed"] = False
             note["updatedAt"] = time.time()
             return note
     raise StoreError("No note matched that id.", "missing_note")

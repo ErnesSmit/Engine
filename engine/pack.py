@@ -251,28 +251,53 @@ def _cited_lines(raw: Any) -> list[dict]:
         if not path or not isinstance(line, int) or line < 1 or not text:
             continue
         found.append({"path": path, "line": line, "text": text})
-        if len(found) >= 80:
+        if len(found) >= 200:
             break
     return found
 
 
-def cited_line_excerpts(pack: dict, name: str = "", citations: list[dict] | None = None) -> list[str]:
-    """Short cited-line excerpts already attached to the pack. Not a source body."""
+DECLARATION_BLOCK_LINES = 16
+
+
+def _citation_keys(citations: list[dict] | None) -> set[tuple[str, int]]:
     wanted: set[tuple[str, int]] = set()
     for citation in citations or []:
         if isinstance(citation, dict) and citation.get("path") and isinstance(citation.get("line"), int):
             wanted.add((str(citation["path"]), int(citation["line"])))
+    return wanted
+
+
+def _name_citation_keys(pack: dict, name: str) -> set[tuple[str, int]]:
+    wanted: set[tuple[str, int]] = set()
+    if not name:
+        return wanted
+    for key in ("entities", "links", "features", "docs", "domain", "tickets"):
+        for item in pack.get(key) or []:
+            if not isinstance(item, dict):
+                continue
+            blob = json.dumps(item, ensure_ascii=True).lower()
+            if name.lower() not in blob and str(item.get("name") or "").lower() != name.lower():
+                continue
+            wanted.update(_citation_keys(item.get("citations") or []))
+    return wanted
+
+
+def _in_declaration_block(path: str, line: int, anchors: set[tuple[str, int]]) -> bool:
+    if not anchors:
+        return True
+    if (path, line) in anchors:
+        return True
+    for anchor_path, anchor_line in anchors:
+        if path == anchor_path and anchor_line <= line < anchor_line + DECLARATION_BLOCK_LINES:
+            return True
+    return False
+
+
+def cited_line_excerpts(pack: dict, name: str = "", citations: list[dict] | None = None) -> list[str]:
+    """Short redacted declaration-block excerpts already attached to the pack. Not a source body."""
+    wanted = _citation_keys(citations)
     if name:
-        for key in ("entities", "links", "features", "docs", "domain", "tickets"):
-            for item in pack.get(key) or []:
-                if not isinstance(item, dict):
-                    continue
-                blob = json.dumps(item, ensure_ascii=True).lower()
-                if name.lower() not in blob and str(item.get("name") or "").lower() != name.lower():
-                    continue
-                for citation in item.get("citations") or []:
-                    if isinstance(citation, dict) and citation.get("path") and isinstance(citation.get("line"), int):
-                        wanted.add((str(citation["path"]), int(citation["line"])))
+        wanted.update(_name_citation_keys(pack, name))
     excerpts: list[str] = []
     for item in pack.get("citedLines") or []:
         if not isinstance(item, dict):
@@ -282,10 +307,10 @@ def cited_line_excerpts(pack: dict, name: str = "", citations: list[dict] | None
         text = str(item.get("text") or "").strip()
         if not path or not isinstance(line, int) or not text:
             continue
-        if wanted and (path, line) not in wanted:
+        if wanted and not _in_declaration_block(path, line, wanted):
             continue
         excerpts.append(f"{path}:{line} {text}")
-        if len(excerpts) >= 6:
+        if len(excerpts) >= DECLARATION_BLOCK_LINES:
             break
     return excerpts
 
@@ -356,11 +381,8 @@ _SUPPORT_STOP = frozenset(
 
 
 def cited_line_records(pack: dict, citations: list[dict] | None = None) -> list[dict]:
-    """Redacted cited-line records already on the pack. Not a source body."""
-    wanted: set[tuple[str, int]] = set()
-    for citation in citations or []:
-        if isinstance(citation, dict) and citation.get("path") and isinstance(citation.get("line"), int):
-            wanted.add((str(citation["path"]), int(citation["line"])))
+    """Redacted declaration-block records already on the pack. Not a source body."""
+    wanted = _citation_keys(citations)
     found: list[dict] = []
     seen: set[tuple[str, int]] = set()
     for item in pack.get("citedLines") or []:
@@ -372,12 +394,14 @@ def cited_line_records(pack: dict, citations: list[dict] | None = None) -> list[
         if not path or not isinstance(line, int) or not text:
             continue
         key = (path, line)
-        if wanted and key not in wanted:
+        if wanted and not _in_declaration_block(path, line, wanted):
             continue
         if key in seen:
             continue
         seen.add(key)
         found.append({"path": path, "line": line, "text": text})
+        if len(found) >= DECLARATION_BLOCK_LINES:
+            break
     return found
 
 
@@ -402,7 +426,7 @@ def _support_tokens(text: str) -> list[str]:
 
 
 def claim_stays_inside_shown_lines(claim: str, lines: list | None) -> bool:
-    """Deterministic support: the claim stays inside the shown redacted line."""
+    """Deterministic support: the claim stays inside the shown redacted declaration block."""
     statement = (claim or "").strip()
     evidence = " ".join(shown_line_texts(lines)).strip()
     if not statement or not evidence:
@@ -415,7 +439,7 @@ def claim_stays_inside_shown_lines(claim: str, lines: list | None) -> bool:
 
 
 def citations_supported_by_shown_lines(claim: str, citations: list[dict], pack: dict) -> bool:
-    """Membership is a first filter. Store only when each shown line supports the claim."""
+    """Membership is a first filter. The shown declaration block must support the claim."""
     if not citations_in_pack(citations, pack):
         return False
     records = cited_line_records(pack, citations)

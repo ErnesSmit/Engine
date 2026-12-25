@@ -60,7 +60,8 @@ Commands:
   engine notes [--file PATH]
 
 Ask JSON fields: caller, payload, allowApi.
-Learn JSON fields: caller, reviewed, pack. Learning stays local-only.
+Learn JSON fields: caller, reviewed, pack, retryId. Learning stays local-only.
+Notes actions: list, confirm, reject, correct, delete.
 """
 
 
@@ -108,7 +109,7 @@ def build_parser() -> argparse.ArgumentParser:
     learn = sub.add_parser("learn", help="Learn from a reviewed evidence pack, or ask about X.")
     learn.add_argument("learn_command", nargs="?", choices=["ask"], help="Ask about X from stored notes.")
     learn.add_argument("--file", help="Read the learn JSON from this file. Default is stdin.")
-    notes = sub.add_parser("notes", help="List, correct, or delete cited learning notes.")
+    notes = sub.add_parser("notes", help="List, confirm, reject, correct, or delete cited learning notes.")
     notes.add_argument("--file", help="Read the notes JSON from this file. Default is stdin.")
     sub.add_parser("setup", help="Report whether Engine config needs setup.")
     sub.add_parser("models", help="List loopback Ollama models.")
